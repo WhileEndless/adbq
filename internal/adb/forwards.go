@@ -148,3 +148,35 @@ func (c *Client) RemoveReverse(ctx context.Context, serial, remote string) (stri
 	}
 	return Run(cmd)
 }
+
+func forwardRemoveAllArgs(kind string) []string {
+	sub := "forward"
+	if kind == "reverse" {
+		sub = "reverse"
+	}
+	return []string{sub, "--remove-all"}
+}
+
+// ForwardRemoveAllCommand renders the adb command that clears all forwards or
+// reverses for serial.
+func ForwardRemoveAllCommand(serial, kind string) string {
+	return DeviceCommandText(serial, forwardRemoveAllArgs(kind)...)
+}
+
+// RemoveAllForwards clears every host->device forward on serial.
+func (c *Client) RemoveAllForwards(ctx context.Context, serial string) (string, error) {
+	cmd, err := c.DeviceCommand(ctx, serial, forwardRemoveAllArgs("forward")...)
+	if err != nil {
+		return "", err
+	}
+	return Run(cmd)
+}
+
+// RemoveAllReverses clears every device->host reverse on serial.
+func (c *Client) RemoveAllReverses(ctx context.Context, serial string) (string, error) {
+	cmd, err := c.DeviceCommand(ctx, serial, forwardRemoveAllArgs("reverse")...)
+	if err != nil {
+		return "", err
+	}
+	return Run(cmd)
+}

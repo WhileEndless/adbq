@@ -101,6 +101,30 @@ func TestFeedShowsSystemLinesWhenEnabled(t *testing.T) {
 	}
 }
 
+func TestFeedHostSidePIDFilterForPreAPI24(t *testing.T) {
+	procs := map[int]adb.ProcOwner{
+		915:  {Name: "com.example.app", UID: 10076},
+		916:  {Name: "com.example.app:service", UID: 10076},
+		1000: {Name: "system_server", UID: 1000},
+		2000: {Name: "com.other.app", UID: 10077},
+	}
+	f, batches := newTestFeed(t, procs, false)
+	f.pkg = "com.example.app"
+	f.mu.Lock()
+	f.hostFilterPID = 915
+	f.mu.Unlock()
+
+	f.lines <- adb.LogEntry{PID: 915, Tag: "Main", Msg: "ok"}
+	f.lines <- adb.LogEntry{PID: 916, Tag: "Svc", Msg: "subproc"}
+	f.lines <- adb.LogEntry{PID: 1000, Tag: "AMS", Msg: "os"}
+	f.lines <- adb.LogEntry{PID: 2000, Tag: "Other", Msg: "other"}
+
+	got := drain(batches)
+	if len(got) != 2 || got[0].Tag != "Main" || got[1].Tag != "Svc" {
+		t.Fatalf("host-side PID filter delivered %+v, want Main + Svc only", got)
+	}
+}
+
 func TestFeedLiveSystemToggleNeedsNoRestart(t *testing.T) {
 	f, batches := newTestFeed(t, testProcs, false)
 	f.lines <- adb.LogEntry{PID: 1000, Tag: "before"}

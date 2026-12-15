@@ -476,6 +476,44 @@ export namespace adb {
 		    return a;
 		}
 	}
+	export class AppPreferences {
+	    checkUpdates: boolean;
+	    includePrereleases: boolean;
+	    skippedVersion: string;
+	    themeMode: string;
+	    accentColor: string;
+	    uiTextSize: string;
+	    monoFontSize: number;
+	    sidebarCompact: boolean;
+	    sidebarShowCounts: boolean;
+	    autoPromptProfile: boolean;
+	    logcatDefaultShowSystem: boolean;
+	    logcatDefaultCollapse: boolean;
+	    logcatMaxLines: number;
+	    screenshotDir: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new AppPreferences(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.checkUpdates = source["checkUpdates"];
+	        this.includePrereleases = source["includePrereleases"];
+	        this.skippedVersion = source["skippedVersion"];
+	        this.themeMode = source["themeMode"];
+	        this.accentColor = source["accentColor"];
+	        this.uiTextSize = source["uiTextSize"];
+	        this.monoFontSize = source["monoFontSize"];
+	        this.sidebarCompact = source["sidebarCompact"];
+	        this.sidebarShowCounts = source["sidebarShowCounts"];
+	        this.autoPromptProfile = source["autoPromptProfile"];
+	        this.logcatDefaultShowSystem = source["logcatDefaultShowSystem"];
+	        this.logcatDefaultCollapse = source["logcatDefaultCollapse"];
+	        this.logcatMaxLines = source["logcatMaxLines"];
+	        this.screenshotDir = source["screenshotDir"];
+	    }
+	}
 	export class AppRunning {
 	    running: boolean;
 	    pid: number;
@@ -1490,6 +1528,20 @@ export namespace adb {
 	    avdHome?: string;
 	    jadxPath?: string;
 	    javaPath?: string;
+	    screenshotDir?: string;
+	    checkUpdates?: boolean;
+	    includePrereleases?: boolean;
+	    skippedVersion?: string;
+	    themeMode?: string;
+	    accentColor?: string;
+	    uiTextSize?: string;
+	    monoFontSize?: number;
+	    sidebarCompact?: boolean;
+	    sidebarShowCounts?: boolean;
+	    autoPromptProfile?: boolean;
+	    logcatDefaultShowSystem?: boolean;
+	    logcatDefaultCollapse?: boolean;
+	    logcatMaxLines?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new HostSettings(source);
@@ -1502,6 +1554,20 @@ export namespace adb {
 	        this.avdHome = source["avdHome"];
 	        this.jadxPath = source["jadxPath"];
 	        this.javaPath = source["javaPath"];
+	        this.screenshotDir = source["screenshotDir"];
+	        this.checkUpdates = source["checkUpdates"];
+	        this.includePrereleases = source["includePrereleases"];
+	        this.skippedVersion = source["skippedVersion"];
+	        this.themeMode = source["themeMode"];
+	        this.accentColor = source["accentColor"];
+	        this.uiTextSize = source["uiTextSize"];
+	        this.monoFontSize = source["monoFontSize"];
+	        this.sidebarCompact = source["sidebarCompact"];
+	        this.sidebarShowCounts = source["sidebarShowCounts"];
+	        this.autoPromptProfile = source["autoPromptProfile"];
+	        this.logcatDefaultShowSystem = source["logcatDefaultShowSystem"];
+	        this.logcatDefaultCollapse = source["logcatDefaultCollapse"];
+	        this.logcatMaxLines = source["logcatMaxLines"];
 	    }
 	}
 	export class HostsApplyPlan {
@@ -2465,6 +2531,81 @@ export namespace main {
 	        this.needsReverse = source["needsReverse"];
 	        this.reason = source["reason"];
 	    }
+	}
+
+}
+
+export namespace updater {
+	
+	export class Release {
+	    tag: string;
+	    version: string;
+	    name: string;
+	    pageUrl: string;
+	    notes: string;
+	    publishedAt: string;
+	    prerelease: boolean;
+	    assetName?: string;
+	    assetUrl?: string;
+	    assetSize?: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new Release(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.tag = source["tag"];
+	        this.version = source["version"];
+	        this.name = source["name"];
+	        this.pageUrl = source["pageUrl"];
+	        this.notes = source["notes"];
+	        this.publishedAt = source["publishedAt"];
+	        this.prerelease = source["prerelease"];
+	        this.assetName = source["assetName"];
+	        this.assetUrl = source["assetUrl"];
+	        this.assetSize = source["assetSize"];
+	    }
+	}
+	export class State {
+	    status: string;
+	    currentVersion: string;
+	    latest?: Release;
+	    checkedAt?: string;
+	    error?: string;
+	    skippedVersion?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new State(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.status = source["status"];
+	        this.currentVersion = source["currentVersion"];
+	        this.latest = this.convertValues(source["latest"], Release);
+	        this.checkedAt = source["checkedAt"];
+	        this.error = source["error"];
+	        this.skippedVersion = source["skippedVersion"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 
 }

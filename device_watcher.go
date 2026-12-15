@@ -48,11 +48,20 @@ type deviceWatcher struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	mu   sync.Mutex
-	last []adb.Device
+	mu       sync.Mutex
+	last     []adb.Device
+	onChange func([]adb.Device, bool)
 
 	// emitFn overrides the Wails event emit; tests set it, production leaves it nil.
 	emitFn func([]adb.Device)
+}
+
+// SetOnChange registers a callback fired whenever the device list is published.
+// enriched is true after Enrich() has populated hardware serials and properties.
+func (w *deviceWatcher) SetOnChange(fn func([]adb.Device, bool)) {
+	w.mu.Lock()
+	w.onChange = fn
+	w.mu.Unlock()
 }
 
 // startDeviceWatcher begins tracking and emitting. Safe to call once, at startup.
@@ -143,7 +152,29 @@ func (w *deviceWatcher) refresh(ctx context.Context) {
 		// makes a hiccup look like every device unplugging at once.
 		return
 	}
+	// On initial load or when the attached transport set changed, publish the
+	// bare list immediately so devices appear right away without waiting for
+	// per-device enrichment. Skip bare publish on steady-state idle refreshes
+	// so enriched fields (Root, IP, Model) never flicker back to empty.
+	w.mu.Lock()
+	transportChanged := !deviceTransportsEqual(w.last, list)
+	w.mu.Unlock()
+	if transportChanged {
+		w.publish(list)
+	}
 	w.enrichAndPublish(ctx, list)
+}
+
+func deviceTransportsEqual(a, b []adb.Device) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].State != b[i].State || a[i].Online != b[i].Online {
+			return false
+		}
+	}
+	return true
 }
 
 // enrichAndPublish fills in per-device detail and publishes.
@@ -154,31 +185,26 @@ func (w *deviceWatcher) enrichAndPublish(ctx context.Context, list []adb.Device)
 		}
 		w.app.client.Enrich(ctx, &list[i])
 	}
-	w.publish(list)
+	w.publishWithFlag(list, true)
 }
 
-// publish stores the list and tells the UI, skipping the event when nothing a
-// user could see has changed. Re-emitting an identical list would re-render the
-// device tabs and re-run every effect keyed on the device — at the fallback
-// poll rate, for a machine sitting idle.
-//
-// It keeps a copy rather than the caller's slice. The push path publishes the
-// bare list the moment a transport appears and then enriches that same backing
-// array in place; holding the caller's slice made `last` alias the very list
-// the next publish compares against, so the enriched version compared equal to
-// itself and was never emitted. The UI kept the bare device — no Android
-// version, no kernel, and Root false — for as long as the app stayed open,
-// which read as "this device is not rooted" on every screen gated on root.
 func (w *deviceWatcher) publish(list []adb.Device) {
+	w.publishWithFlag(list, false)
+}
+
+func (w *deviceWatcher) publishWithFlag(list []adb.Device, enriched bool) {
 	snapshot := append([]adb.Device(nil), list...)
 	w.mu.Lock()
 	same := devicesEqual(w.last, snapshot)
 	w.last = snapshot
+	onChange := w.onChange
 	w.mu.Unlock()
-	if same {
-		return
+	if !same {
+		w.emit(snapshot)
 	}
-	w.emit(snapshot)
+	if onChange != nil && (!same || enriched) {
+		onChange(snapshot, enriched)
+	}
 }
 
 // emit sends the list to the frontend. A field rather than a direct call so the

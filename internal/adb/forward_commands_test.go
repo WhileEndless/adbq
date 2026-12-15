@@ -48,3 +48,12 @@ func TestForwardCommandsForRowsStaysAligned(t *testing.T) {
 		t.Errorf("row order changed: %#v", got)
 	}
 }
+
+func TestForwardRemoveAllCommand(t *testing.T) {
+	if got, want := ForwardRemoveAllCommand("emulator-5554", "forward"), "adb -s emulator-5554 forward --remove-all"; got != want {
+		t.Errorf("forward remove-all:\n got  %s\n want %s", got, want)
+	}
+	if got, want := ForwardRemoveAllCommand("emulator-5554", "reverse"), "adb -s emulator-5554 reverse --remove-all"; got != want {
+		t.Errorf("reverse remove-all:\n got  %s\n want %s", got, want)
+	}
+}

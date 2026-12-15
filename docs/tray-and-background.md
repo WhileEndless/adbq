@@ -2,15 +2,22 @@
 
 ## macOS hızlı işlemleri
 
-adbq'nun menü çubuğu ikonu **Device** menüsünden seçilen çevrimiçi cihazda çalışır. **Recent Apps** mevcut Frida geçmişindeki son on kaydı gösterir. Her paketin menüsündeki **Start with Frida** uygulamayı kayıtlı script'lerle başlatır. Daha önce Attach kullanılmışsa **Attach with Frida** çalışan sürece bağlanır. Aynı menüden ADB ile başlatabilir, yeniden başlatabilir, onay vererek uygulama verisini sıfırlayabilir ve son işlemin komutlarını görebilirsin.
+adbq'nun menü çubuğu ikonu en üstte **Open adbq** ve hemen altında aktif **Device** (`Copy serial`, `Copy IP`, `Refresh devices`) seçicisiyle açılır:
+- **Apps · Click: Start with Frida**: Frida geçmişindeki ve script bağlı uygulamalar tek bir birleşik listede görünür. Satıra **doğrudan tıklamak** (gerekirse kurulu `frida-server`'ı otomatik başlatarak) doğrudan **Start with Frida** çalıştırır; satırın **alt menüsüne** girildiğinde `Start/Restart with Frida`, `Attach with Frida`, aktifse `Stop Frida session`, o uygulamaya filtrelenmiş `Open Logcat`, `Launch`, `Restart`, `Force stop` ve onaylı `Clear data…` bulunur. Aktif Frida oturumu olan uygulamalar dolu şimşek ikonuyla (`bolt.circle.fill`) gösterilir ve tekrar tıklandığında mevcut oturumu durdurup uygulamayı kapatıp baştan Frida ile başlatır.
+- **Frida**: Aktif oturumları tek tıkla durdurma, `frida-server` başlatma/durdurma, `Forward Frida (27042 → 27042)` ve `Open Frida in adbq`.
+- **Hızlı cihaz eylemleri**: `Start/Stop scrcpy`, `Open Logcat`, `Take screenshot` (bitince `Reveal in Finder` destekli bildirim paneliyle), `Start/Stop screen record`.
+- **Alt araçlar (Device Tools / Emulators / Profile)**: *Device Tools* (Network & Proxy, Forwards & Reverses, Connectivity & ADB, Power), *Emulators* (bağlı cihaz olmasa bile yerel AVD başlatma/durdurma) ve en altta *Profile* alt menüsü (manuel profil seçme/temizleme/yakalama).
+- **Otomatik profil popup'ı**: Bağlı profili olan bir cihaz takıldığında ana pencere açıksa uygulama içi onay penceresi, pencere menü çubuğuna gizliyse odak çalmayan yüzer macOS onay popup'ı (`menubar.ShowDialog`) doğrudan ekranda açılarak profili adımları ve komutlarıyla uygulamak isteyip istemediğinizi sorar (Ayarlar → General'dan kapatılabilir).
+- **Anlık geri bildirim**: Hatalar, profil uygulama raporları ve ekran görüntüsü/kayıt çıktıları odak çalmayan (`NonactivatingPanel`, `FullScreenAuxiliary`) yüzer panelde komutlarla birlikte gösterilir.
 
-**Start scrcpy** seçili cihazın ekranını ayrı bir pencerede açar. Yansıtma çalışırken aynı menüden **Stop scrcpy** ile durdurabilirsin.
+Pencereyi `X` ile kapatınca `OnBeforeClose` yalnızca ana pencereyi gizler (`runtime.WindowHide` → `orderOut:nil`); Wails v2'nin `HideWindowOnClose` seçeneği `[NSApp hide:nil]` çağırdığı için kullanılmaz. **Open adbq** pencereyi geri getirir, **Quit adbq** arka plan işlemlerini de kapatır.
 
-Pencereyi kapatınca adbq arka planda çalışır. **Open adbq** pencereyi geri getirir, **Quit adbq** arka plan işlemlerini de kapatır.
+Başka bir uygulamanın tam ekran alanında (ve ekran kilitleyip açma / uyku-uyanma sonrasında) menünün güvenilir biçimde açılabilmesi için:
+- `build/darwin/Info.plist` içinde `LSUIElement = true` tanımlıdır ve `internal/menubar/status_darwin.m` açılışta (ve `NSApplicationDidFinishLaunchingNotification` sonrasında) `NSApplicationActivationPolicyAccessory` politikasını garanti eder.
+- Menü sürekli pasif `statusItem.menu` olarak bırakılmak yerine `NSStatusBarButton` tıklamasında taze oluşturulup yalnızca o tıklama süresince `statusItem.menu` üzerine geçici olarak atanarak yerel `performClick:` ile açılır (`menuDidClose:` anında ayrılır); böylece hem tam ekran Space'lerde güvenilir açılır hem de menü çubuğunun tam altına hizalanarak ilk satırın kırpılması veya sonradan belirmesi engellenir.
+- Ekran kilidi açma (`NSWorkspaceSessionDidBecomeActiveNotification`, `com.apple.screenIsUnlocked`), uyku/uyanma (`NSWorkspaceDidWakeNotification`, `NSWorkspaceScreensDidWakeNotification`) ve ekran değişikliği (`NSApplicationDidChangeScreenParametersNotification`) olaylarında `NSStatusItem` konumunu koruyarak (`autosaveName`) yeniden kurulur.
 
-Başka bir uygulamanın tam ekran alanında da menünün açılabilmesi için adbq, menü çubuğu ikonunu kurarken AppKit'in `Accessory` politikasına geçer. Bu modda adbq Dock'ta ve `⌘Tab` uygulama değiştiricisinde görünmez.
-
-`toolbar.go` cihaz seçimine, aksiyon tanımlarına ve sonuçlara sahip. `internal/menubar` menü modelini AppKit ana kuyruğunda çizer. Menü açılırken cihaz izleyicisinin anlık görüntüsü ve mevcut Frida geçmişi okunur. Yeni bir paket aksiyonu eklerken Go'daki aksiyon tanımına etiketi, komut önizlemesini ve çalıştırıcıyı ekle.
+`toolbar.go` cihaz/profil seçimine, aksiyon tanımlarına ve sonuçlara sahip. `internal/menubar` menü modelini AppKit ana kuyruğunda çizer. Menü açılırken yalnızca bellek içi durum (cihaz izleyicisi, profil deposu, önbellekli AVD listesi ve Frida geçmişi) okunur. Yeni bir cihaz/paket aksiyonu eklerken Go'daki aksiyon tanımına etiketi, komut önizlemesini ve çalıştırıcıyı ekle.
 
 ## Diğer platformlar için tasarım notları
 

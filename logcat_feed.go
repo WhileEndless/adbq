@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -90,32 +91,42 @@ type logcatFeed struct {
 	// without a live Wails context.
 	emit func(event string, data any)
 
-	mu      sync.Mutex
-	stream  *adb.LogcatStream
-	procs   map[int]adb.ProcOwner
-	nudged  map[int]bool // pids we already asked the device about
-	lastPID int          // pid the package filter is currently pinned to
+	mu            sync.Mutex
+	stream        *adb.LogcatStream
+	procs         map[int]adb.ProcOwner
+	nudged        map[int]bool // pids we already asked the device about
+	lastPID       int          // pid the package filter is currently pinned to
+	hostFilterPID int          // non-zero when --pid is unsupported and filtering happens host-side
+	usePidFlag    bool         // true when device logcat supports --pid (API 24+)
+	useTailFlag   bool         // true when device logcat supports -T (API 23+)
 	// lastPoll is stamped on every refresh ATTEMPT, not only on success: a
 	// device whose `ps` keeps failing must not be re-probed in a tight loop.
 	lastPoll time.Time
 }
 
 // startLogcatFeed spawns the adb stream plus the batching and proc-refresh
-// goroutines. tailLines is passed through to `logcat -T`.
+// goroutines. tailLines is passed through to `logcat -T` when supported.
 func (a *App) startLogcatFeed(serial, pkg string, showSystem bool, tailLines int) (*logcatFeed, error) {
 	ctx, cancel := context.WithCancel(a.ctx)
+	usePidFlag, useTailFlag := true, true
+	if caps := a.client.Capabilities(ctx, serial); caps != nil && caps.SDK > 0 {
+		usePidFlag = caps.SDK >= 24
+		useTailFlag = caps.SDK >= 23
+	}
 	f := &logcatFeed{
-		app:    a,
-		serial: serial,
-		ev:     "logcat:" + serial,
-		pkg:    pkg,
-		lines:  make(chan adb.LogEntry, feedBuffer),
-		cancel: cancel,
-		done:   make(chan struct{}),
-		nudge:  make(chan struct{}, 1),
-		clear:  make(chan struct{}, 1),
-		nudged: map[int]bool{},
-		emit:   func(event string, data any) { runtime.EventsEmit(a.ctx, event, data) },
+		app:         a,
+		serial:      serial,
+		ev:          "logcat:" + serial,
+		pkg:         pkg,
+		usePidFlag:  usePidFlag,
+		useTailFlag: useTailFlag,
+		lines:       make(chan adb.LogEntry, feedBuffer),
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		nudge:       make(chan struct{}, 1),
+		clear:       make(chan struct{}, 1),
+		nudged:      map[int]bool{},
+		emit:        func(event string, data any) { runtime.EventsEmit(a.ctx, event, data) },
 	}
 	f.sys.Store(showSystem)
 
@@ -153,19 +164,29 @@ func (a *App) startLogcatFeed(serial, pkg string, showSystem bool, tailLines int
 	return f, nil
 }
 
-// pid reports which process the current stream is filtered to, or 0 for the
-// whole device. Used to render the command that is actually running.
-func (f *logcatFeed) pid() int {
+// commandFlags reports the actual pid and tail arguments the running stream uses.
+func (f *logcatFeed) commandFlags() (pid int, tail int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.lastPID
+	if f.usePidFlag {
+		pid = f.lastPID
+	}
+	if f.useTailFlag {
+		tail = logcatTailLines
+	}
+	return pid, tail
 }
 
 // attach starts an adb stream (optionally pid-filtered) and installs it as the
 // feed's current one, retiring whatever it replaces. It is the single place a
 // stream is swapped, so the "did someone stop us mid-start" check lives here.
 func (f *logcatFeed) attach(ctx context.Context, pid, tailLines int) error {
-	s, err := f.app.client.StartLogcat(ctx, f.serial, pid, feedBuffer, tailLines)
+	f.mu.Lock()
+	usePidFlag := f.usePidFlag
+	useTailFlag := f.useTailFlag
+	f.mu.Unlock()
+
+	s, err := f.app.client.StartLogcatWithFlags(ctx, f.serial, pid, feedBuffer, tailLines, usePidFlag, useTailFlag)
 	if err != nil {
 		return err
 	}
@@ -179,6 +200,11 @@ func (f *logcatFeed) attach(ctx context.Context, pid, tailLines int) error {
 	f.mu.Lock()
 	old := f.stream
 	f.stream, f.lastPID = s, pid
+	if pid > 0 && !usePidFlag {
+		f.hostFilterPID = pid
+	} else {
+		f.hostFilterPID = 0
+	}
 	f.mu.Unlock()
 	if old != nil {
 		old.Stop()
@@ -265,6 +291,26 @@ var reconnectDelays = []time.Duration{
 // retried — that would spin forever on something a retry cannot fix — and is
 // reported to the user instead.
 func (f *logcatFeed) recover(ctx context.Context, reason string, pid int) {
+	// Pre-API-24 logcat rejects --pid and pre-API-23 rejects -T. Degrade flags
+	// once and fall back to host-side PID filtering instead of letting the pane
+	// die on older Android ROMs or older adb binaries.
+	if adb.IsRejectedFlagError(reason) {
+		f.mu.Lock()
+		canDegrade := (pid > 0 && f.usePidFlag) || f.useTailFlag
+		if pid > 0 && f.usePidFlag {
+			f.usePidFlag = false
+		}
+		if f.useTailFlag {
+			f.useTailFlag = false
+		}
+		f.mu.Unlock()
+		if canDegrade {
+			if err := f.attach(ctx, pid, 0); err == nil {
+				f.emit(f.ev+":pid", pid)
+				return
+			}
+		}
+	}
 	if !adb.IsTransientStreamEnd(reason) {
 		f.fail(reason)
 		return
@@ -381,6 +427,7 @@ func (f *logcatFeed) Clear() {
 func (f *logcatFeed) classify(e *adb.LogEntry) bool {
 	f.mu.Lock()
 	own, known := f.procs[e.PID]
+	hostPID := f.hostFilterPID
 	if known {
 		e.Proc = own.Name
 		e.App = own.IsApp()
@@ -393,6 +440,18 @@ func (f *logcatFeed) classify(e *adb.LogEntry) bool {
 		f.requestRefresh()
 	}
 	f.mu.Unlock()
+
+	// On pre-API-24 devices where logcat lacks --pid, filter host-side against
+	// the resolved PID and package process name (including :service sub-procs).
+	if hostPID > 0 {
+		if e.PID == hostPID {
+			return true
+		}
+		if known && f.pkg != "" && (own.Name == f.pkg || strings.HasPrefix(own.Name, f.pkg+":")) {
+			return true
+		}
+		return false
+	}
 
 	// A package filter is enforced by adb itself via --pid, so every line here
 	// already belongs to the chosen app. Applying the OS filter on top of it
@@ -442,6 +501,11 @@ func (f *logcatFeed) pollProcs(ctx context.Context) {
 		// polled for the rest of the session.
 		if f.dead.Load() {
 			return
+		}
+		// Avoid spawning `ps` every few seconds while the Logcat screen is not
+		// visible and no package filter is waiting to attach.
+		if f.quiet.Load() && f.pkg == "" {
+			continue
 		}
 		f.refreshProcs(ctx)
 		if f.pkg != "" {

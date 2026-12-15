@@ -147,11 +147,21 @@ var exemptBindings = map[string]string{
 	"RootSignals":               "reads root indicators",
 	"RootAVDInfo":               "reports the rootAVD tool's status; downloads nothing",
 	"SetAppFridaScripts":        "host-side per-app script binding; nothing on the device moves",
+
+	// ── App preferences and software update checks: host-side config only. ──
+	"SaveAppPreferences":  "persists host-side UI/update preferences in host.json",
+	"ResetAppPreferences": "resets host-side UI/update preferences to defaults",
+	"PickScreenshotDir":   "file dialog for host-side screenshot output directory",
+	"PickADBPath":         "file dialog; delegates to SetADBPath which touches DomSDK",
+	"SkipUpdateVersion":   "persists a host-side skipped release tag",
+	"OpenExternalURL":     "opens a validated GitHub release URL in the host browser",
 }
+
+var bindingSourceFiles = []string{"app.go", "profiles_app.go", "app_invalidate.go", "update_app.go"}
 
 func TestEveryMutatingBindingDeclaresItsCacheDomains(t *testing.T) {
 	fset := token.NewFileSet()
-	files := []string{"app.go", "profiles_app.go", "app_invalidate.go"}
+	files := bindingSourceFiles
 
 	touches := map[string]bool{} // method name → calls a.touch/a.touchAll
 	methods := map[string]bool{} // exported methods on *App
@@ -208,7 +218,7 @@ func TestEveryMutatingBindingDeclaresItsCacheDomains(t *testing.T) {
 func TestExemptBindingsAreAllRealMethods(t *testing.T) {
 	fset := token.NewFileSet()
 	methods := map[string]bool{}
-	for _, name := range []string{"app.go", "profiles_app.go", "app_invalidate.go"} {
+	for _, name := range bindingSourceFiles {
 		f, err := parser.ParseFile(fset, name, nil, 0)
 		if err != nil {
 			t.Fatalf("parse %s: %v", name, err)

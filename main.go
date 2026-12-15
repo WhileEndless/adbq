@@ -15,6 +15,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/options/linux"
 	"github.com/wailsapp/wails/v2/pkg/options/mac"
+	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 //go:embed all:frontend/dist
@@ -43,6 +44,14 @@ func main() {
 	var toolbarMu sync.Mutex
 	var stopToolbar func()
 	var toolbarClosed bool
+	var allowQuit bool
+
+	requestQuit := func(ctx context.Context) {
+		toolbarMu.Lock()
+		allowQuit = true
+		toolbarMu.Unlock()
+		runtime.Quit(ctx)
+	}
 
 	// Create application with options
 	err := wails.Run(&options.App{
@@ -54,14 +63,32 @@ func main() {
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
-		BackgroundColour:  &options.RGBA{R: 12, G: 12, B: 16, A: 1},
-		HideWindowOnClose: menubar.Supported,
+		BackgroundColour: &options.RGBA{R: 12, G: 12, B: 16, A: 1},
+		// Do not use HideWindowOnClose on macOS: Wails v2 implements it via
+		// [NSApp hide:nil], which marks the whole application hidden and causes
+		// Cocoa NSMenu popups from NSStatusItem to fail in full-screen Spaces
+		// after screen lock/unlock. Ordering out only the window in OnBeforeClose
+		// keeps NSApp unhidden while still living in the menu bar.
+		OnBeforeClose: func(ctx context.Context) bool {
+			if !menubar.Supported {
+				return false
+			}
+			toolbarMu.Lock()
+			quitting := allowQuit
+			toolbarMu.Unlock()
+			if quitting {
+				return false
+			}
+			app.setWindowHidden(true)
+			runtime.WindowHide(ctx)
+			return true
+		},
 		OnStartup: func(ctx context.Context) {
 			app.startup(ctx)
 			if menubar.Supported {
 				toolbarMu.Lock()
 				if !toolbarClosed {
-					stopToolbar = app.mountToolbar(ctx)
+					stopToolbar = app.mountToolbar(ctx, func() { requestQuit(ctx) })
 				}
 				toolbarMu.Unlock()
 			}

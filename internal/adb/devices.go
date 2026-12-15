@@ -196,8 +196,8 @@ func (c *Client) probeDynamic(ctx context.Context, serial string) dynamicProbe {
 	const cmd = "id" +
 		"; echo '@@@'; ls -d /sbin/.magisk /data/adb/magisk /data/adb/modules 2>/dev/null" +
 		"; echo '@@@'; magisk -V 2>/dev/null" +
-		"; echo '@@@'; ip -f inet addr show wlan0 2>/dev/null" +
-		"; echo '@@@'; ip -f inet addr 2>/dev/null" +
+		"; echo '@@@'; ip -f inet addr show wlan0 2>/dev/null || ifconfig wlan0 2>/dev/null" +
+		"; echo '@@@'; ip -f inet addr 2>/dev/null || ifconfig 2>/dev/null" +
 		"; echo '@@@'; cat /sys/class/net/wlan0/address 2>/dev/null"
 	out, err := c.Shell(ctx, serial, cmd)
 	if err != nil && strings.TrimSpace(out) == "" {
@@ -292,26 +292,38 @@ func (c *Client) rootFrom(ctx context.Context, serial string, dyn dynamicProbe, 
 	return false, "", false
 }
 
-// firstInetAddr returns the first IPv4 address from `ip ... addr` output,
-// stripping any /CIDR suffix. When skipLoopback is true, 127.0.0.1 is ignored.
+// firstInetAddr returns the first IPv4 address from `ip ... addr` or `ifconfig`
+// output, stripping any /CIDR suffix or `addr:` prefix. When skipLoopback is
+// true, 127.0.0.1 is ignored.
 func firstInetAddr(out string, skipLoopback bool) string {
 	for _, raw := range strings.Split(out, "\n") {
 		ln := strings.TrimSpace(raw)
-		if !strings.HasPrefix(ln, "inet ") {
+		var ip string
+		switch {
+		case strings.HasPrefix(ln, "inet "):
+			fs := strings.Fields(ln)
+			if len(fs) < 2 {
+				continue
+			}
+			ip = strings.TrimPrefix(fs[1], "addr:")
+			if i := strings.Index(ip, "/"); i > 0 {
+				ip = ip[:i]
+			}
+		case strings.Contains(ln, " ip ") && strings.Contains(ln, " mask "):
+			// Legacy Android toolbox `ifconfig wlan0`:
+			// "wlan0: ip 192.0.2.15 mask 255.255.255.0 flags [up ...]"
+			if _, after, ok := strings.Cut(ln, " ip "); ok {
+				if fs := strings.Fields(after); len(fs) > 0 {
+					ip = fs[0]
+				}
+			}
+		default:
 			continue
-		}
-		fs := strings.Fields(ln)
-		if len(fs) < 2 {
-			continue
-		}
-		ip := fs[1]
-		if i := strings.Index(ip, "/"); i > 0 {
-			ip = ip[:i]
 		}
 		if skipLoopback && ip == "127.0.0.1" {
 			continue
 		}
-		if ip != "" {
+		if ip != "" && ip != "0.0.0.0" {
 			return ip
 		}
 	}

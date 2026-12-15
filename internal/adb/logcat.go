@@ -1,6 +1,7 @@
 package adb
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
@@ -64,13 +65,19 @@ func (s *LogcatStream) ExitReason() string {
 
 // StartLogcat spawns `adb -s serial logcat -v threadtime [--pid=N] [-T tail]`.
 // Optional pid filter applied via --pid (API 24+). When tailLines > 0, only the
-// last N lines are pulled before live-tailing (logcat -T).
+// last N lines are pulled before live-tailing (logcat -T, API 23+).
 func (c *Client) StartLogcat(ctx context.Context, serial string, pid int, buffer int, tailLines int) (*LogcatStream, error) {
+	return c.StartLogcatWithFlags(ctx, serial, pid, buffer, tailLines, true, true)
+}
+
+// StartLogcatWithFlags lets the caller gate --pid (API 24+) and -T (API 23+)
+// when talking to older Android ROMs or adb builds that reject them.
+func (c *Client) StartLogcatWithFlags(ctx context.Context, serial string, pid int, buffer int, tailLines int, usePidFlag, useTailFlag bool) (*LogcatStream, error) {
 	args := []string{"-s", serial, "logcat", "-v", "threadtime"}
-	if pid > 0 {
+	if pid > 0 && usePidFlag {
 		args = append(args, "--pid="+strconv.Itoa(pid))
 	}
-	if tailLines > 0 {
+	if tailLines > 0 && useTailFlag {
 		args = append(args, "-T", strconv.Itoa(tailLines))
 	}
 	// Explicit `*:V` filterspec so verbosity is decided here, not by whatever
@@ -103,13 +110,44 @@ func (c *Client) StartLogcat(ctx context.Context, serial string, pid int, buffer
 	return s, nil
 }
 
+// readLogLine reads one newline-delimited line without failing on arbitrarily
+// long lines (unlike bufio.Scanner, which aborts the whole stream on ErrTooLong).
+// Bytes beyond maxRawLine are drained to the next newline and discarded.
+const maxRawLine = 64 << 10
+
+func readLogLine(r *bufio.Reader) (string, error) {
+	var buf []byte
+	for {
+		frag, isPrefix, err := r.ReadLine()
+		if len(frag) > 0 && len(buf) < maxRawLine {
+			take := maxRawLine - len(buf)
+			if len(frag) < take {
+				take = len(frag)
+			}
+			buf = append(buf, frag[:take]...)
+		}
+		if err != nil {
+			if len(buf) > 0 && err == io.EOF {
+				return string(buf), nil
+			}
+			return "", err
+		}
+		if !isPrefix {
+			return string(buf), nil
+		}
+	}
+}
+
 func (s *LogcatStream) pump() {
 	defer close(s.ch)
 	defer close(s.done)
-	sc := LineScanner(s.stdout)
+	r := bufio.NewReaderSize(s.stdout, 64*1024)
 	var last *LogEntry
-	for sc.Scan() {
-		line := sc.Text()
+	for {
+		line, err := readLogLine(r)
+		if err != nil {
+			break
+		}
 		if entry, ok := parseThreadtime(line); ok {
 			cp := entry
 			s.ch <- cp
@@ -146,6 +184,27 @@ func (s *LogcatStream) pump() {
 			s.exitReason.Store(firstLine(msg))
 		}
 	}
+}
+
+// IsRejectedFlagError reports whether stderr indicates that the device's
+// `logcat` binary rejected a flag such as --pid (API < 24) or -T (API < 23).
+func IsRejectedFlagError(reason string) bool {
+	if reason == "" {
+		return false
+	}
+	low := strings.ToLower(reason)
+	for _, m := range []string{
+		"unrecognized option",
+		"unknown option",
+		"invalid option",
+		"usage: logcat",
+		"bad -",
+	} {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // transientExitReasons are the adb diagnostics that mean "the connection went
@@ -270,6 +329,8 @@ func parseThreadtime(line string) (LogEntry, bool) {
 		if before, after, found := strings.Cut(rest, ": "); found {
 			tag = strings.TrimSpace(before)
 			msg = after
+		} else if strings.HasSuffix(rest, ":") {
+			tag = strings.TrimSpace(strings.TrimSuffix(rest, ":"))
 		}
 		return LogEntry{
 			Time:  strings.Join(fields[:i], " "),
@@ -323,7 +384,7 @@ func isLogLevel(b byte) bool {
 
 // PidOf returns the PID of the named package or 0 if not running.
 func (c *Client) PidOf(ctx context.Context, serial, pkg string) (int, error) {
-	out, err := c.Shell(ctx, serial, "pidof "+pkg)
+	out, err := c.Shell(ctx, serial, "pidof "+shellQuote(pkg))
 	if err == nil {
 		if fields := strings.Fields(strings.TrimSpace(out)); len(fields) > 0 {
 			if pid, perr := strconv.Atoi(fields[0]); perr == nil {

@@ -74,7 +74,7 @@ func TestE2EOneClickMultiScript(t *testing.T) {
 	if len(binding.ScriptIDs) != 2 {
 		t.Fatalf("binding did not persist: %+v", binding)
 	}
-	ver, port, err := a.ensureDeviceFridaServer(serial, func(string) {})
+	ver, port, err := a.ensureDeviceFridaServer(a.ctx, serial, func(string) {})
 	if err != nil {
 		t.Fatalf("ensureDeviceFridaServer: %v", err)
 	}

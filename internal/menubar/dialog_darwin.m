@@ -48,7 +48,52 @@ static NSScreen *ADBQDialogScreen(void) {
     for (NSScreen *screen in NSScreen.screens) {
         if (NSPointInRect(mouse, screen.frame)) return screen;
     }
-    return NSScreen.mainScreen;
+    return NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+}
+
+static NSAttributedString *ADBQFormatDialogText(NSString *title, NSString *message) {
+    NSDictionary *titleAttrs = @{
+        NSFontAttributeName: [NSFont boldSystemFontOfSize:15],
+        NSForegroundColorAttributeName: NSColor.labelColor,
+    };
+    NSDictionary *bodyAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:NSFont.systemFontSize],
+        NSForegroundColorAttributeName: NSColor.labelColor,
+    };
+    NSFont *monoFont = [NSFont userFixedPitchFontOfSize:11.5];
+    if (@available(macOS 10.15, *)) {
+        monoFont = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+    }
+    NSDictionary *monoAttrs = @{
+        NSFontAttributeName: monoFont,
+        NSForegroundColorAttributeName: NSColor.secondaryLabelColor,
+    };
+
+    NSMutableAttributedString *text = [[[NSMutableAttributedString alloc]
+        initWithString:title attributes:titleAttrs] autorelease];
+    if (message.length == 0) {
+        return text;
+    }
+
+    NSRange cmdHeader = [message rangeOfString:@"\n\nCommands\n"];
+    if (cmdHeader.location != NSNotFound) {
+        NSString *prefix = [message substringToIndex:cmdHeader.location];
+        NSString *commands = [message substringFromIndex:NSMaxRange(cmdHeader)];
+        [text appendAttributedString:[[[NSAttributedString alloc]
+            initWithString:[@"\n\n" stringByAppendingString:prefix] attributes:bodyAttrs] autorelease]];
+        [text appendAttributedString:[[[NSAttributedString alloc]
+            initWithString:@"\n\nCommands\n" attributes:@{
+                NSFontAttributeName: [NSFont boldSystemFontOfSize:NSFont.smallSystemFontSize],
+                NSForegroundColorAttributeName: NSColor.secondaryLabelColor,
+            }] autorelease]];
+        [text appendAttributedString:[[[NSAttributedString alloc]
+            initWithString:commands attributes:monoAttrs] autorelease]];
+        return text;
+    }
+
+    [text appendAttributedString:[[[NSAttributedString alloc]
+        initWithString:[@"\n\n" stringByAppendingString:message] attributes:bodyAttrs] autorelease]];
+    return text;
 }
 
 static void ADBQPresentDialog(uintptr_t requestID, NSString *title, NSString *message,
@@ -59,8 +104,12 @@ static void ADBQPresentDialog(uintptr_t requestID, NSString *title, NSString *me
     }
 
     NSScreen *screen = ADBQDialogScreen();
+    if (!screen) {
+        ADBQDialogResponse(requestID, ADBQDialogDismissed);
+        return;
+    }
     NSRect available = screen.visibleFrame;
-    CGFloat width = MIN(480, NSWidth(available) - 32);
+    CGFloat width = MAX(320, MIN(520, NSWidth(available) - 32));
     const CGFloat padding = 20;
     CGFloat bodyWidth = width - 2 * padding;
 
@@ -74,7 +123,9 @@ static void ADBQPresentDialog(uintptr_t requestID, NSString *title, NSString *me
     panel.releasedWhenClosed = NO;
     panel.canHide = NO;
     panel.hidesOnDeactivate = NO;
-    panel.level = NSFloatingWindowLevel;
+    // Status window level stays visible above both foreign full-screen Spaces
+    // and floating utility windows without activating the main app.
+    panel.level = NSStatusWindowLevel;
     panel.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary;
     panel.title = title;
     panel.titleVisibility = NSWindowTitleHidden;
@@ -94,19 +145,12 @@ static void ADBQPresentDialog(uintptr_t requestID, NSString *title, NSString *me
     buttonRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     NSSize buttonSize = buttonRow.fittingSize;
 
-    NSFont *bodyFont = [NSFont systemFontOfSize:NSFont.systemFontSize];
-    NSMutableAttributedString *text = [[[NSMutableAttributedString alloc]
-        initWithString:title attributes:@{NSFontAttributeName: [NSFont boldSystemFontOfSize:15],
-                                         NSForegroundColorAttributeName: NSColor.labelColor}] autorelease];
-    NSAttributedString *body = [[[NSAttributedString alloc]
-        initWithString:[@"\n\n" stringByAppendingString:message]
-            attributes:@{NSFontAttributeName: bodyFont, NSForegroundColorAttributeName: NSColor.labelColor}] autorelease];
-    [text appendAttributedString:body];
+    NSAttributedString *text = ADBQFormatDialogText(title, message);
 
     CGFloat bodyY = padding + buttonSize.height + 16;
-    CGFloat maxBodyHeight = MIN(340, NSHeight(available) - bodyY - padding - 56);
+    CGFloat maxBodyHeight = MAX(80, MIN(360, NSHeight(available) - bodyY - padding - 56));
     CGFloat measuredHeight = ceil([text boundingRectWithSize:NSMakeSize(bodyWidth, CGFLOAT_MAX)
-        options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading].size.height);
+        options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading].size.height) + 4;
     BOOL scrollable = measuredHeight > maxBodyHeight;
     CGFloat bodyHeight = MIN(measuredHeight, maxBodyHeight);
 
@@ -117,6 +161,7 @@ static void ADBQPresentDialog(uintptr_t requestID, NSString *title, NSString *me
 
     NSTextView *textView = [[[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, scroll.contentSize.width, bodyHeight)] autorelease];
     textView.editable = NO;
+    textView.selectable = YES;
     textView.drawsBackground = NO;
     textView.verticallyResizable = YES;
     textView.autoresizingMask = NSViewWidthSizable;

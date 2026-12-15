@@ -10,8 +10,8 @@ import * as API from '../wailsjs/go/main/App';
 import {EventsOn, EventsOff} from '../wailsjs/runtime/runtime';
 import {LogEntry} from './types';
 
-/** Ring capacity per device. ~200 B per entry bounds history at a few MB. */
-const LOGCAT_MAX = 5000;
+/** Default ring capacity per device. ~200 B per entry bounds history at a few MB. */
+const DEFAULT_LOGCAT_MAX = 5000;
 
 /**
  * Lines arrive from the backend already batched (~10 events/s). Repainting on
@@ -22,9 +22,8 @@ const RENDER_MS = 120;
 
 /**
  * How long an identical line stays "already seen". Applied as a rolling
- * window, so a line repeating every 200ms — Samsung's keyboard is a good
- * example — shows once and then stays quiet until it actually stops for a
- * while.
+ * window, so a line repeating every 200ms (e.g. an input method daemon) shows
+ * once and then stays quiet until it actually stops for a while.
  */
 const REPEAT_WINDOW_MS = 10_000;
 
@@ -49,6 +48,8 @@ const NO_LINES: LogEntry[] = [];
 class LogcatStore {
   private states: Record<string, LogcatState> = {};
   private rings: Record<string, LogEntry[]> = {};
+  private maxLines = DEFAULT_LOGCAT_MAX;
+  private defaultShowSystem = false;
   /**
    * While paused the screen renders this snapshot instead of the live ring.
    * The ring keeps filling underneath — pausing freezes the *view*, it does
@@ -96,30 +97,45 @@ class LogcatStore {
 
   // ── Commands ───────────────────────────────────────────────────────────
 
+  /** Updates defaults applied to newly started feeds and trims rings if shrunk. */
+  configure(opts: {maxLines?: number; defaultShowSystem?: boolean}) {
+    if (opts.defaultShowSystem !== undefined) {
+      this.defaultShowSystem = opts.defaultShowSystem;
+    }
+    if (opts.maxLines !== undefined && opts.maxLines >= 500) {
+      this.maxLines = opts.maxLines;
+      for (const serial of Object.keys(this.rings)) {
+        const ring = this.rings[serial];
+        if (ring && ring.length > this.maxLines) {
+          ring.splice(0, ring.length - this.maxLines);
+          this.scheduleRepaint(serial);
+        }
+      }
+    }
+  }
+
   /**
    * Called on every mount and on every filter change. The backend decides
-   * whether a restart is actually needed and says so, which is the only
-   * reliable signal for when the buffer must be dropped: a restarted feed
-   * re-delivers a tail, while a healthy one keeps streaming into the buffer we
-   * already have. React StrictMode calls this twice on mount; the second call
-   * is a no-op for exactly that reason.
+   * whether a restart is actually needed and emits `logcat:<serial>:reset`
+   * BEFORE starting the replacement stream, so freshly delivered tail lines
+   * and status banners are never wiped after the RPC resolves.
    */
   ensure(serial: string, pkgFilter: string) {
     if (!serial) return;
     const prev = this.states[serial];
-    const showSystem = prev?.showSystem ?? false;
+    const showSystem = prev ? prev.showSystem : this.defaultShowSystem;
     this.listen(serial);
-    this.patch(serial, {pkgFilter, running: true, error: ''});
+    this.patch(serial, {pkgFilter, showSystem, running: true, error: ''});
     API.EnsureLogcat(serial, pkgFilter, showSystem)
-      .then(restarted => {
-        if (restarted) {
-          this.rings[serial] = [];
-          delete this.frozen[serial];
-          delete this.recent[serial];
-          this.patch(serial, {paused: false});
-        }
-      })
       .catch(e => this.patch(serial, {running: false, error: String(e)}));
+  }
+
+  reconnect(serial: string) {
+    if (!serial) return;
+    const pkg = this.states[serial]?.pkgFilter ?? '';
+    API.StopLogcat(serial)
+      .catch(() => {})
+      .finally(() => this.ensure(serial, pkg));
   }
 
   setFilter(serial: string, pkgFilter: string) {
@@ -223,9 +239,18 @@ class LogcatStore {
   private listen(serial: string) {
     if (this.unsubs[serial]) return;
     const ev = `logcat:${serial}`;
+    const resetEv = `${ev}:reset`;
+    // Emitted by the backend right before a fresh stream attaches, guaranteeing
+    // old lines are cleared without racing the new stream's initial tail dump.
+    const offReset = EventsOn(resetEv, () => {
+      this.rings[serial] = [];
+      delete this.frozen[serial];
+      delete this.recent[serial];
+      this.patch(serial, {paused: false, error: ''});
+    });
     // The backend emits arrays; a lone entry is still accepted so a mismatched
     // frontend/backend pair degrades instead of showing nothing.
-    EventsOn(ev, (batch: LogEntry[] | LogEntry) => {
+    const offLines = EventsOn(ev, (batch: LogEntry[] | LogEntry) => {
       const entries = Array.isArray(batch) ? batch : [batch];
       if (!entries.length) return;
       const ring = this.rings[serial] || (this.rings[serial] = []);
@@ -233,11 +258,16 @@ class LogcatStore {
       // off and see them, which would be impossible if we dropped them here.
       if (this.states[serial]?.pkgFilter) this.markRepeats(serial, entries);
       ring.push(...entries);
-      if (ring.length > LOGCAT_MAX) ring.splice(0, ring.length - LOGCAT_MAX);
+      if (ring.length > this.maxLines) ring.splice(0, ring.length - this.maxLines);
       // Recording continues while paused — pause freezes the view only.
       if (!this.states[serial]?.paused) this.scheduleRepaint(serial);
     });
-    this.unsubs[serial] = () => EventsOff(ev);
+    this.unsubs[serial] = () => {
+      offReset();
+      offLines();
+      EventsOff(ev);
+      EventsOff(resetEv);
+    };
   }
 }
 

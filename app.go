@@ -10,9 +10,12 @@ import (
 	goruntime "runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"adbq/internal/adb"
+	"adbq/internal/menubar"
+	"adbq/internal/updater"
 	"adbq/internal/version"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -73,6 +76,19 @@ type App struct {
 	// devices publishes the device list to the UI. It owns both the push
 	// subscription and the fallback poll — see device_watcher.go.
 	devices *deviceWatcher
+
+	updMu      sync.Mutex
+	updChecker *updater.Checker
+	updState   updater.State
+
+	// windowHidden tracks whether the main window is currently ordered out to
+	// the macOS menu bar so background device-connect popups know whether to
+	// surface a native dialog or let the visible React UI handle them.
+	windowHidden atomic.Bool
+}
+
+func (a *App) setWindowHidden(hidden bool) {
+	a.windowHidden.Store(hidden)
 }
 
 func NewApp() *App {
@@ -132,9 +148,12 @@ func (a *App) startup(ctx context.Context) {
 	a.scrcpy.OnExit(func(serial string) {
 		runtime.EventsEmit(a.ctx, scrcpyEvent, scrcpyStatus{Serial: serial, Active: false})
 	})
+	a.scrcpy.OnFocus(menubar.FocusProcess)
 	// Reconcile persisted sessions: anything we left running on a device when
 	// adbq crashed/closed comes back as a task entry the user can see.
 	go a.reconcileSessions()
+	// Check for newer GitHub releases in the background when enabled in settings.
+	a.startUpdateLoop(ctx)
 }
 
 // reconcileSessions walks ~/.adbq/sessions.json and either re-attaches each
@@ -1128,9 +1147,15 @@ func (a *App) ResetADBStats() { adb.ResetADBStats() }
 // Callers must hold lcMu.
 func (a *App) restartLogcatLocked(serial, pkgFilter string, showSystem bool) error {
 	a.stopLogcatFeed(serial)
+	// Signal the frontend to drop its old ring BEFORE starting the new stream
+	// so the initial `-T` backfill and any "waiting for app" banner arrive into
+	// a clean buffer instead of being wiped after EnsureLogcat resolves.
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "logcat:"+serial+":reset", nil)
+	}
 	// A short tail gives the screen something to show immediately instead of an
 	// empty pane while waiting for the device to say something.
-	f, err := a.startLogcatFeed(serial, pkgFilter, showSystem, 100)
+	f, err := a.startLogcatFeed(serial, pkgFilter, showSystem, logcatTailLines)
 	if err != nil {
 		return err
 	}
@@ -1170,6 +1195,7 @@ func (a *App) EnsureLogcat(serial, pkgFilter string, showSystem bool) (bool, err
 	a.mu.Unlock()
 	if f != nil && f.pkg == pkgFilter && f.Alive() {
 		f.SetShowSystem(showSystem)
+		f.SetQuiet(false)
 		return false, nil
 	}
 	return true, a.restartLogcatLocked(serial, pkgFilter, showSystem)
@@ -1182,11 +1208,11 @@ func (a *App) LogcatCommands(serial string) adb.StreamCommands {
 	a.mu.Lock()
 	f := a.logcats[serial]
 	a.mu.Unlock()
-	pid := 0
+	pid, tail := 0, logcatTailLines
 	if f != nil {
-		pid = f.pid()
+		pid, tail = f.commandFlags()
 	}
-	stream, clear := adb.LogcatCommandsFor(serial, pid, logcatTailLines, a.client.Renderer(a.ctx, serial))
+	stream, clear := adb.LogcatCommandsFor(serial, pid, tail, a.client.Renderer(a.ctx, serial))
 	return adb.StreamCommands{Stream: stream, Clear: clear}
 }
 
@@ -2408,20 +2434,66 @@ func (a *App) repeatFridaSession(ctx context.Context, serial string, entry adb.F
 	if entry.Mode != "attach" {
 		defer a.touch(serial, adb.DomApps)
 	}
-	// Servers started outside adbq may be absent from the inventory. In that
-	// case let Frida connect using its default port as the Sessions screen did.
+	if a.frida == nil {
+		return nil, fmt.Errorf("frida store unavailable")
+	}
+	// If this package already has a live Frida session on this device, tear it
+	// down first so re-launching / repeating works cleanly instead of colliding
+	// with the previous session. When spawning, also force-stop the app so
+	// Frida gets a clean cold start.
+	stoppedExisting := a.stopRunningFridaSessions(serial, entry.Package)
+	if entry.Mode != "attach" && stoppedExisting {
+		_, _ = a.client.ForceStopApp(ctx, serial, entry.Package)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	scriptIDs := entry.ScriptIDs
+	if len(scriptIDs) == 0 {
+		if binding := a.frida.GetAppScripts(entry.Package); len(binding.ScriptIDs) > 0 {
+			scriptIDs = binding.ScriptIDs
+		}
+	}
+	// Check for an already-running frida-server. If none is running and the
+	// device has an installed binary, start it automatically so one-click
+	// launches from the menu bar work right after plugging in or rebooting.
+	// When no binary is inventoried at all, leave port 0 so an externally
+	// launched frida-server on the default port can still be reached.
 	servers, _ := a.client.ListFridaServers(ctx, serial)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	runtimeVer := entry.RuntimeVer
 	port := 0
-	for _, server := range servers {
-		if server.Active {
-			port = server.Port
-			break
+	if ver, p, ok := a.runningFridaServer(serial, servers); ok {
+		port = p
+		if runtimeVer == "" {
+			runtimeVer = ver
+		}
+	} else if len(servers) > 0 {
+		ver, p, err := a.ensureDeviceFridaServer(ctx, serial, func(string) {})
+		if err != nil {
+			return nil, err
+		}
+		port = p
+		if runtimeVer == "" {
+			runtimeVer = ver
 		}
 	}
-	return a.startFridaSession(ctx, serial, entry.Package, entry.Mode, entry.RuntimeVer, port, entry.ScriptIDs)
+	if runtimeVer != "" {
+		if _, kind := a.frida.ResolveForVersion(runtimeVer); kind == "none" && a.frida.ManagedEnabled() {
+			if _, err := a.frida.EnsureVenv(ctx, runtimeVer, func(stage string) {
+				if a.ctx != nil {
+					runtime.EventsEmit(a.ctx, "frida-venv:progress", map[string]string{"version": runtimeVer, "stage": stage})
+				}
+			}); err != nil {
+				return nil, fmt.Errorf("prepare host frida %s: %w", runtimeVer, err)
+			}
+		}
+	}
+	return a.startFridaSession(ctx, serial, entry.Package, entry.Mode, runtimeVer, port, scriptIDs)
 }
 
 // collectScripts resolves library script IDs to name+source pairs for the driver.
@@ -2506,6 +2578,24 @@ func (a *App) RemoveFridaSession(id string) {
 	}
 }
 
+// stopRunningFridaSessions detaches and stops any live Frida sessions for
+// (serial, pkg) so a fresh spawn/attach does not collide with an older driver.
+func (a *App) stopRunningFridaSessions(serial, pkg string) bool {
+	a.fridaMu.Lock()
+	var active []*adb.FridaSession
+	for _, s := range a.fridaSess {
+		info := s.Info()
+		if info.Serial == serial && info.Package == pkg && info.Status == "running" {
+			active = append(active, s)
+		}
+	}
+	a.fridaMu.Unlock()
+	for _, s := range active {
+		s.Stop()
+	}
+	return len(active) > 0
+}
+
 // StartAppWithFrida is the one-click orchestration behind "Start/Attach with
 // Frida" in the Apps screen. It uses the package's saved script binding, ensures
 // a frida-server is running on the device (auto-starting an installed binary when
@@ -2524,9 +2614,13 @@ func (a *App) StartAppWithFrida(serial, pkg, mode string) (adb.FridaSessionInfo,
 	if mode == "" {
 		mode = binding.Mode
 	}
+	if a.stopRunningFridaSessions(serial, pkg) && mode != "attach" {
+		_, _ = a.client.ForceStopApp(a.ctx, serial, pkg)
+		time.Sleep(250 * time.Millisecond)
+	}
 
 	progress("ensuring frida-server")
-	ver, port, err := a.ensureDeviceFridaServer(serial, progress)
+	ver, port, err := a.ensureDeviceFridaServer(a.ctx, serial, progress)
 	if err != nil {
 		return adb.FridaSessionInfo{}, err
 	}
@@ -2549,8 +2643,11 @@ func (a *App) StartAppWithFrida(serial, pkg, mode string) (adb.FridaSessionInfo,
 
 // ensureDeviceFridaServer returns the running frida-server's version and the
 // port it listens on, starting an installed binary first when none is running.
-func (a *App) ensureDeviceFridaServer(serial string, progress func(string)) (string, int, error) {
-	servers, err := a.client.ListFridaServers(a.ctx, serial)
+func (a *App) ensureDeviceFridaServer(ctx context.Context, serial string, progress func(string)) (string, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	servers, err := a.client.ListFridaServers(ctx, serial)
 	if err != nil {
 		return "", 0, fmt.Errorf("check frida-server: %w", err)
 	}
@@ -2566,13 +2663,17 @@ func (a *App) ensureDeviceFridaServer(serial string, progress func(string)) (str
 		return "", 0, fmt.Errorf("none of the %d frida-server binaries on the device can run here — install one for this device's architecture in Frida → Server", len(servers))
 	}
 	progress("starting frida-server " + pick.Version)
-	if _, err := a.client.StartFrida(a.ctx, serial, pick.Path, "", 0); err != nil {
+	if _, err := a.client.StartFrida(ctx, serial, pick.Path, "", 0); err != nil {
 		return "", 0, fmt.Errorf("start frida-server: %w", err)
 	}
 	// Give it a moment, then read back what actually came up.
 	for range 10 {
-		time.Sleep(300 * time.Millisecond)
-		fresh, err := a.client.ListFridaServers(a.ctx, serial)
+		select {
+		case <-ctx.Done():
+			return "", 0, ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
+		fresh, err := a.client.ListFridaServers(ctx, serial)
 		if err != nil {
 			continue
 		}
@@ -2911,7 +3012,7 @@ func (a *App) ExportAppDataWithPicker(serial, pkg string) (string, error) {
 // ─── Screenshot ──────────────────────────────────────────────────────────
 
 func (a *App) TakeScreenshot(serial string) (string, error) {
-	return a.client.Screenshot(a.ctx, serial, "")
+	return a.client.Screenshot(a.ctx, serial, a.GetAppPreferences().ScreenshotDir)
 }
 
 func (a *App) SaveScreenshotAs(serial string) (string, error) {

@@ -125,6 +125,17 @@ export function Spacer() { return <div className='spacer' style={{flex: 1}}/>; }
 // ─── Modal ────────────────────────────────────────────────────────────────
 
 export function Modal({open, onClose, title, children, footer, width}:{open: boolean; onClose:()=>void; title: string; children: React.ReactNode; footer?: React.ReactNode; width?: number}) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
   if (!open) return null;
   return (
     <div className='modal-backdrop' onClick={onClose}>

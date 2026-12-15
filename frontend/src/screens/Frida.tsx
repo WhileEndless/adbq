@@ -977,11 +977,21 @@ function FridaSessionsTab({device}: {device: adb.Device}) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function repeat(h: adb.FridaHistoryEntry) {
+  const livePkgs = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of sessions) {
+      if (!s.ended && s.info.status === 'running' && (!device?.id || s.info.serial === device.id)) {
+        set.add(s.info.package);
+      }
+    }
+    return set;
+  }, [sessions, device?.id]);
+
+  async function repeat(pkg: string) {
     if (!device?.id) { showToast({title: 'No device', body: 'Connect a device first', kind: 'err'}); return; }
-    setRepeating(h.package);
+    setRepeating(pkg);
     try {
-      const info = await API.RepeatFridaSession(device.id, h.package);
+      const info = await API.RepeatFridaSession(device.id, pkg);
       store.adoptFridaSession(info);
       setSelId(info.id);
       loadHistory();
@@ -1009,20 +1019,27 @@ function FridaSessionsTab({device}: {device: adb.Device}) {
             No history yet. Launch an app from <strong>Start with Frida</strong> in Apps; it’ll appear here for one-click repeat.
           </div>
         )}
-        {history.map(h => (
+        {history.map(h => {
+          const isLive = livePkgs.has(h.package);
+          return (
           <div key={h.package} className='frida-recent-row' style={{display: 'flex', alignItems: 'center', gap: 8, padding: '7px 10px', borderBottom: '1px solid var(--border)'}}>
             <div style={{minWidth: 0, flex: 1}}>
-              <div className='mono' style={{fontSize: 12, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}}>{h.package}</div>
+              <div style={{display: 'flex', alignItems: 'center', gap: 6}}>
+                {isLive && <span className='pulse' title='Active Frida session'/>}
+                <span className='mono' style={{fontSize: 12, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}}>{h.package}</span>
+              </div>
               <div className='subtle' style={{fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}}>
                 {h.mode}{h.scriptNames && h.scriptNames.length ? ' · ' + h.scriptNames.join(', ') : ' · no scripts'} · {fmtAgo(h.lastRun)}{h.count > 1 ? ` · ×${h.count}` : ''}
               </div>
             </div>
-            <button className='btn sm primary' disabled={!!repeating} onClick={() => repeat(h)} title='Run again with the same scripts'>
-              {repeating === h.package ? '…' : <><Icon.Play/>Repeat</>}
+            <button className='btn sm primary' disabled={repeating === h.package} onClick={() => repeat(h.package)}
+                    title={isLive ? 'Stop active session, force-stop app, and restart with Frida' : 'Run again with the same scripts'}>
+              {repeating === h.package ? '…' : isLive ? <><Icon.Refresh width={12} height={12}/>Restart</> : <><Icon.Play/>Repeat</>}
             </button>
             <button className='btn sm' title='Forget' onClick={() => forget(h.package)}><Icon.Trash width={11} height={11}/></button>
           </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );
@@ -1049,7 +1066,7 @@ function FridaSessionsTab({device}: {device: adb.Device}) {
           </div>
         </div>
       </div>
-      {sel ? <FridaConsole key={sel.info.id} slice={sel}/> : <div className='muted' style={{padding: 20, fontSize: 13}}>Select a session, or Repeat a recent app to start one.</div>}
+      {sel ? <FridaConsole key={sel.info.id} slice={sel} restarting={repeating === sel.info.package} onRestart={() => repeat(sel.info.package)}/> : <div className='muted' style={{padding: 20, fontSize: 13}}>Select a session, or Repeat a recent app to start one.</div>}
     </div>
   );
 }
@@ -1137,7 +1154,7 @@ function fridaRow(m: adb.FridaMsg): FridaRow | null {
   return {m, cat, tag, text};
 }
 
-function FridaConsole({slice}: {slice: import('../store').FridaSessionSlice}) {
+function FridaConsole({slice, restarting, onRestart}: {slice: import('../store').FridaSessionSlice; restarting?: boolean; onRestart?: () => void}) {
   const store = useStore();
   const wrap = React.useRef<HTMLDivElement>(null);
   const [searchInput, setSearchInput] = useState('');
@@ -1217,6 +1234,12 @@ function FridaConsole({slice}: {slice: import('../store').FridaSessionSlice}) {
           {label: 'Same attach with the frida CLI', commands: slice.info.commands?.cli},
         ]}/>
         <button className='btn sm' onClick={() => store.clearFridaSession(id)}>Clear</button>
+        {onRestart && (
+          <button className='btn sm' disabled={restarting} onClick={onRestart}
+                  title='Kill active session, force-stop app, and restart with Frida'>
+            <Icon.Refresh width={12} height={12}/>{restarting ? '…' : 'Restart'}
+          </button>
+        )}
         {!slice.ended && slice.info.status === 'running'
           ? <button className='btn sm danger' onClick={() => store.stopFridaSession(id)}><Icon.Stop/>Stop</button>
           : <button className='btn sm' onClick={() => store.removeFridaSession(id)}><Icon.Trash width={11} height={11}/>Remove</button>}

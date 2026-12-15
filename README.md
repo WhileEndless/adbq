@@ -45,14 +45,16 @@ is genuinely exercised and what merely builds.
 - **Multi-device tabs** — every connected device gets its own tab; switch with one click.
 - **Overview** — manufacturer, model, Android version, SDK, build, kernel, ABI,
   IP, MAC, Wi-Fi SSID, root method (Magisk / userdebug / su), live battery/RAM/CPU.
-- **Logcat** — `adb logcat -v threadtime` streamed live, per-app PID filter (with
-  a searchable picker for 100+ packages), level filter, text search with
-  highlighting, export to `.txt`. OS-owned lines are hidden by default (one
-  toggle brings them back) and the view is windowed, so a chatty device stays
-  readable instead of drowning the screen in kernel audit spam. With an app
-  selected, lines it repeats within 10 seconds collapse to the first one —
-  toggleable, and honoured by Export. Scrolling up stops the auto-scroll from
-  dragging you back; a pill offers the way to the newest line.
+- **Logcat** — `adb logcat -v threadtime` streamed live across Android and ADB
+  versions (SDK-gated `--pid` / `-T` with automatic runtime fallback and
+  host-side PID filtering for older ROMs, plus an unlimited line reader),
+  per-app PID filter (searchable picker for 100+ packages), level filter, text
+  search with highlighting, reconnect button, and export to `.txt`. OS-owned
+  lines are hidden by default (configurable in Settings) and the view is
+  windowed, so a chatty device stays readable. With an app selected, lines it
+  repeats within 10 seconds collapse to the first one — toggleable, and
+  honoured by Export. Scrolling up stops auto-scroll; a pill jumps back to the
+  newest line.
 - **Shell** — multiple concurrent interactive sessions per device, including root
   sessions that auto-`su`.
 - **Apps** — install (file picker), uninstall, force-stop, clear data, launch,
@@ -80,9 +82,27 @@ is genuinely exercised and what merely builds.
   decode, full layer detail, Wireshark-syntax display filter, memory/disk caps,
   cross-screen persistence, save-after-stop, on-device `tcpdump` auto-install.
 - **iptables** — on-device rule management with a safety undo.
-- **Screenshot** — `adb exec-out screencap -p` captured to disk with a save dialog.
-- **Theme** — light, dark, and system (follows `prefers-color-scheme`); accent
-  palette persisted to `localStorage`.
+- **Screenshot & screen record** — `adb exec-out screencap -p` captured to your
+  configured screenshot folder (with Reveal in Finder), plus screen recording.
+- **macOS menu bar quick actions** — lives in the macOS menu bar even when the
+  main window is closed (works reliably over full-screen Spaces and after screen
+  lock/unlock): `Open adbq` at the top, device picker (`Copy serial`, `Copy IP`,
+  `Refresh`), unified Frida app list (direct click to start/restart with Frida
+  with auto-started `frida-server`, submenu for Attach, Stop session, per-app
+  Logcat, Launch, Restart, Force stop, and confirmed Clear data), `Start/Stop
+  scrcpy` (auto-focused on macOS), `Open Logcat`, Screenshot, Screen Record,
+  Device Tools (Network & Proxy, Forwards & Reverses, Connectivity & ADB, Power),
+  Emulators, and Profiles (with automatic floating confirmation popup when a
+  device with a bound profile connects in the background). See
+  [`docs/tray-and-background.md`](docs/tray-and-background.md).
+- **Settings & software updates** — searchable, tabbed Settings (`⌘,`: General,
+  Appearance, Logcat, Tools & SDK, Diagnostics) persisted to `~/.adbq/host.json`:
+  theme previews (Automatic / Light / Dark), 8-color accent palette, interface
+  size (`Compact` / `Default` / `Comfortable`, also `⌥⌘+` / `⌥⌘−` / `⌥⌘0`),
+  monospace font size, sidebar layout toggles, Logcat defaults & buffer size,
+  custom `adb`/SDK/screenshot paths, and optional automatic GitHub Releases
+  update checks (beta channel, release notes, version skip, or turn off
+  completely).
 
 ## Download
 
@@ -195,7 +215,7 @@ all read from it, and CI **fails a release if the pushed tag does not match that
 file** — so it can never drift.
 
 adbq follows [Semantic Versioning](https://semver.org) with a `v` prefix; the
-current line is a **beta** (`v0.1.0-beta`). Pre-1.0 means the UI and bindings may
+current line is a **beta** (`v0.5.0-beta`). Pre-1.0 means the UI and bindings may
 still change between minor versions.
 
 Cutting a release:
@@ -217,9 +237,13 @@ adbq/
 ├── app.go                  # Wails bindings: thin layer over internal/adb
 ├── app_invalidate.go       # cache-domain declarations for mutating bindings
 ├── device_watcher.go       # publishes the device list (push, with poll fallback)
+├── toolbar.go              # macOS menu bar quick actions & background profile prompts
+├── update_app.go           # persisted preferences & GitHub Releases update loop
 ├── main.go                 # Wails bootstrap + `--version` flag
 ├── internal/
 │   ├── version/            # single source of truth for the version
+│   ├── menubar/            # native macOS NSStatusItem, floating dialogs, scrcpy focus
+│   ├── updater/            # GitHub Releases semver checker (stdlib-only)
 │   └── adb/
 │       ├── adb.go          # Client (binary lookup, exec, su wrapping)
 │       ├── metrics.go      # adb process-spawn counters (Settings → adb load)
@@ -241,6 +265,7 @@ adbq/
 │       └── stats.go        # /proc/meminfo, /proc/loadavg, dumpsys battery
 ├── frontend/src/
 │   ├── App.tsx             # shell (titlebar, device tabs, sidebar)
+│   ├── components/         # SettingsModal, UpdateModal, CodeEditor
 │   ├── ui.tsx              # theme hook, toasts, modals, search
 │   ├── cache.tsx           # the one client cache; keys carry their domain
 │   ├── lib/poll.ts         # polling gated on visibility and on what can change

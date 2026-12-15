@@ -44,14 +44,16 @@ yüz) ile geliştirilmiştir ve küçük bir yerel ikili (binary) olarak çalı�
 - **Çoklu cihaz sekmeleri** — bağlı her cihaz kendi sekmesini alır; tek tıkla geçiş.
 - **Genel bakış** — üretici, model, Android sürümü, SDK, build, çekirdek, ABI,
   IP, MAC, Wi-Fi SSID, root yöntemi (Magisk / userdebug / su), canlı batarya/RAM/CPU.
-- **Logcat** — `adb logcat -v threadtime` canlı akış, uygulama bazlı PID filtresi
-  (100+ paket için aranabilir seçici), seviye filtresi, vurgulamalı metin arama,
+- **Logcat** — farklı Android ve ADB sürümlerinde güvenilir `adb logcat -v
+  threadtime` canlı akışı (eski ROM'lar için SDK'ya göre `--pid` / `-T` kapılama,
+  otomatik çalışma zamanı yedeği, host tarafı PID filtreleme ve satır uzunluğu
+  sınırı olmadan okuma), uygulama bazlı PID filtresi (100+ paket için aranabilir
+  seçici), seviye filtresi, vurgulamalı metin arama, yeniden bağlanma düğmesi ve
   `.txt` dışa aktarma. İşletim sistemine ait satırlar varsayılan olarak gizlidir
-  (tek düğmeyle geri gelir) ve liste pencerelenmiş çizilir; böylece konuşkan bir
-  cihaz ekranı çekirdek audit gürültüsüne boğmaz. Bir uygulama seçiliyken, o
-  uygulamanın 10 saniye içinde yinelediği satırlar ilkine daraltılır — açılıp
-  kapatılabilir, dışa aktarma da buna uyar. Yukarı kaydırınca otomatik takip
-  devreden çıkar; en yeni satıra dönmek için altta bir düğme belirir.
+  (Ayarlar'dan değiştirilebilir) ve liste pencerelenmiş çizilir. Bir uygulama
+  seçiliyken 10 saniye içinde yinelenen satırlar ilkine daraltılır; yukarı
+  kaydırınca otomatik takip durur ve en yeni satıra dönmek için altta düğme
+  belirir.
 - **Shell** — cihaz başına birden çok eşzamanlı etkileşimli oturum; root
   oturumları otomatik `su`.
 - **Uygulamalar** — yükleme (dosya seçici), kaldırma, zorla durdurma, veri
@@ -80,10 +82,27 @@ yüz) ile geliştirilmiştir ve küçük bir yerel ikili (binary) olarak çalı�
   bellek/disk sınırları, ekranlar arası kalıcılık, durdurduktan sonra kaydetme,
   cihaza `tcpdump` otomatik kurulumu.
 - **iptables** — cihaz üzerinde güvenli geri-alma ile kural yönetimi.
-- **Ekran görüntüsü** — `adb exec-out screencap -p` ile diske kaydetme ve
-  kaydetme penceresi.
-- **Tema** — açık, koyu ve sistem (`prefers-color-scheme` izler); vurgu paleti
-  `localStorage`'da saklanır.
+- **Ekran görüntüsü ve ekran kaydı** — `adb exec-out screencap -p` ile seçili
+  ekran görüntüsü klasörüne kaydetme (Finder'da gösterme destekli) ve ekran kaydı.
+- **macOS menü çubuğu hızlı işlemleri** — ana pencere kapatıldığında bile menü
+  çubuğunda yaşar (tam ekran Space'lerde ve ekran kilitleyip açma sonrasında
+  güvenilir çalışır): en üstte `Open adbq`, cihaz seçici (`Copy serial`,
+  `Copy IP`, `Refresh`), birleşik Frida uygulama listesi (doğrudan tıkla
+  `frida-server`'ı otomatik başlatarak Frida ile başlat/yeniden başlat; alt
+  menüde Attach, aktif oturumu durdurma, uygulama bazlı Logcat, Launch, Restart,
+  Force stop ve onaylı Clear data), otomatik odaklanan `Start/Stop scrcpy`,
+  `Open Logcat`, ekran görüntüsü/kaydı, Device Tools (Network & Proxy, Forwards
+  & Reverses, Connectivity & ADB, Power), Emulators ve Profile yönetimi (bağlı
+  profili olan cihaz arka planda takıldığında otomatik yüzer onay popup'ı ile).
+  Ayrıntılar için [`docs/tray-and-background.md`](docs/tray-and-background.md).
+- **Ayarlar ve otomatik güncelleme kontrolü** — aranabilir ve 5 sekmeli Ayarlar
+  (`⌘,`: General, Appearance, Logcat, Tools & SDK, Diagnostics),
+  `~/.adbq/host.json` içinde saklanır: tema önizleme kartları (Automatic / Light
+  / Dark), 8 renkli vurgu paleti, arayüz ölçeği (`Compact` / `Default` /
+  `Comfortable`, ayrıca `⌥⌘+` / `⌥⌘−` / `⌥⌘0`), kod/log yazı tipi boyutu, kenar
+  çubuğu seçenekleri, Logcat varsayılanları ve tampon boyutu, özel
+  `adb`/SDK/ekran görüntüsü yolları ve isteğe bağlı kapatılabilir GitHub Releases
+  otomatik güncelleme kontrolü (beta kanalı, sürüm notları ve sürüm atlama).
 
 ## İndirme
 
@@ -197,7 +216,7 @@ hepsi buradan okur; CI ise **push edilen etiket bu dosyayla eşleşmezse yayın�
 başarısız sayar** — böylece asla birbirinden ayrı düşemez.
 
 adbq, `v` öneki ile [Anlamsal Sürümleme](https://semver.org/lang/tr/)'yi izler;
-mevcut hat bir **beta**'dır (`v0.1.0-beta`). 1.0 öncesi olması, arayüz ve
+mevcut hat bir **beta**'dır (`v0.5.0-beta`). 1.0 öncesi olması, arayüz ve
 binding'lerin minör sürümler arasında değişebileceği anlamına gelir.
 
 Bir sürüm çıkarmak:
@@ -219,9 +238,13 @@ adbq/
 ├── app.go                  # Wails binding'leri: internal/adb üzerinde ince katman
 ├── app_invalidate.go       # mutasyon yapan binding'lerin önbellek domain beyanı
 ├── device_watcher.go       # cihaz listesini yayınlar (push, poll yedekli)
+├── toolbar.go              # macOS menü çubuğu hızlı işlemleri ve arka plan profil popup'ı
+├── update_app.go           # kalıcı tercihler ve GitHub Releases güncelleme döngüsü
 ├── main.go                 # Wails önyükleme + `--version` bayrağı
 ├── internal/
 │   ├── version/            # sürüm için tek doğru kaynak
+│   ├── menubar/            # yerel macOS NSStatusItem, yüzer diyaloglar, scrcpy odaklama
+│   ├── updater/            # GitHub Releases semver denetleyici (yalnızca stdlib)
 │   └── adb/
 │       ├── adb.go          # Client (ikili arama, exec, su sarmalama)
 │       ├── metrics.go      # adb süreç sayaçları (Settings → adb load)
@@ -243,6 +266,7 @@ adbq/
 │       └── stats.go        # /proc/meminfo, /proc/loadavg, dumpsys battery
 ├── frontend/src/
 │   ├── App.tsx             # kabuk (başlık çubuğu, cihaz sekmeleri, kenar çubuğu)
+│   ├── components/         # SettingsModal, UpdateModal, CodeEditor
 │   ├── ui.tsx              # tema hook'u, toast'lar, modallar, arama
 │   ├── cache.tsx           # tek istemci önbelleği; anahtarlar domain taşır
 │   ├── lib/poll.ts         # görünürlüğe ve değişebilirliğe kapılı poll

@@ -91,3 +91,38 @@ func TestFilterUnsupportedArgs(t *testing.T) {
 		t.Errorf("v2 filter = %v, want unchanged", got)
 	}
 }
+
+func TestScrcpyOnFocusInvokedOnStartAndRefocus(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a POSIX shell")
+	}
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "scrcpy")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexec /bin/sleep 30\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewScrcpyManager()
+	manager.binPath, manager.major = binary, 2
+	t.Cleanup(manager.StopAll)
+
+	focused := make(chan int, 2)
+	manager.OnFocus(func(pid int, _ <-chan struct{}) {
+		focused <- pid
+	})
+
+	if err := manager.Start(context.Background(), "dev-1", ScrcpyDefaultArgs("dev-1")); err != nil {
+		t.Fatal(err)
+	}
+	firstPID := <-focused
+	if firstPID <= 0 {
+		t.Fatalf("expected positive PID on initial focus, got %d", firstPID)
+	}
+	// Calling Start again while already active should refocus the same PID.
+	if err := manager.Start(context.Background(), "dev-1", ScrcpyDefaultArgs("dev-1")); err != nil {
+		t.Fatal(err)
+	}
+	secondPID := <-focused
+	if secondPID != firstPID {
+		t.Fatalf("refocus PID = %d, want %d", secondPID, firstPID)
+	}
+}

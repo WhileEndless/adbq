@@ -23,6 +23,9 @@ type ScrcpyManager struct {
 	major   int // cached scrcpy major version (0 = not yet probed/unknown)
 	// onExit is notified when a mirror ends. See OnExit.
 	onExit func(serial string)
+	// onFocus brings a newly started (or already-running) mirror window to the
+	// foreground on platforms where fork+exec'd GUI tools start unfocused.
+	onFocus func(pid int, done <-chan struct{})
 }
 
 // scrcpyV2OnlyFlags are options the v1.x CLI rejects; they're stripped unless we
@@ -39,6 +42,14 @@ func NewScrcpyManager() *ScrcpyManager {
 func (m *ScrcpyManager) OnExit(f func(serial string)) {
 	m.mu.Lock()
 	m.onExit = f
+	m.mu.Unlock()
+}
+
+// OnFocus registers an optional platform callback invoked with the scrcpy PID
+// when a mirror starts (or when Start is called for an already-active serial).
+func (m *ScrcpyManager) OnFocus(f func(pid int, done <-chan struct{})) {
+	m.mu.Lock()
+	m.onFocus = f
 	m.mu.Unlock()
 }
 
@@ -175,7 +186,14 @@ func (m *ScrcpyManager) Command(serial string, extraArgs []string) string {
 }
 
 func (m *ScrcpyManager) Start(ctx context.Context, serial string, extraArgs []string) error {
-	if m.IsActive(serial) {
+	m.mu.Lock()
+	existing := m.procs[serial]
+	focus := m.onFocus
+	m.mu.Unlock()
+	if existing != nil {
+		if focus != nil && existing.Process != nil {
+			focus(existing.Process.Pid, nil)
+		}
 		return nil
 	}
 	bin, err := m.Binary()
@@ -196,8 +214,12 @@ func (m *ScrcpyManager) Start(ctx context.Context, serial string, extraArgs []st
 		m.mu.Unlock()
 		return errors.New("scrcpy manager is shutting down")
 	}
-	if m.procs[serial] != nil {
+	if existing := m.procs[serial]; existing != nil {
+		focus := m.onFocus
 		m.mu.Unlock()
+		if focus != nil && existing.Process != nil {
+			focus(existing.Process.Pid, nil)
+		}
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -209,10 +231,14 @@ func (m *ScrcpyManager) Start(ctx context.Context, serial string, extraArgs []st
 		return err
 	}
 	m.procs[serial] = cmd
+	focus = m.onFocus
 	m.mu.Unlock()
 
 	// done is closed by the Wait goroutine when scrcpy exits.
 	done := make(chan struct{})
+	if focus != nil && cmd.Process != nil {
+		focus(cmd.Process.Pid, done)
+	}
 	go func() {
 		_ = cmd.Wait()
 		m.mu.Lock()

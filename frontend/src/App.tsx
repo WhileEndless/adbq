@@ -1,15 +1,15 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {adb} from '../wailsjs/go/models';
+import {adb, updater} from '../wailsjs/go/models';
 import * as API from '../wailsjs/go/main/App';
 import {Icon} from './icons';
-import {Badge, CodeBlock, CommandPreview, ConfirmHost, commandToast, IconBtn, Modal, PromptHost, ToastHost, confirmDialog, showToast, promptDialog, useTheme, ThemeMode} from './ui';
-import {invalidateJadxInfo, jadxInfo} from './lib/jadx';
+import {Badge, CommandPreview, ConfirmHost, commandToast, IconBtn, Modal, PromptHost, ToastHost, showToast, promptDialog, useTheme, ThemeMode} from './ui';
 import {EventsOn} from '../wailsjs/runtime/runtime';
 import {StoreProvider} from './store';
 import {logcatStore} from './logcatStore';
 import {TasksTray} from './tasks';
 import {Screen} from './types';
 import markUrl from './assets/brand-mark.png';
+import {SettingsModal, UpdateModal, isUpdateActionable} from './components/SettingsModal';
 import {OverviewScreen} from './screens/Overview';
 import {LogcatScreen} from './screens/Logcat';
 import {ShellScreen} from './screens/Shell';
@@ -25,7 +25,6 @@ import {EmulatorsScreen} from './screens/Emulators';
 import {ProfileSelector, ProfileEditor, ApplyConfirm, PastDevices, deviceKey} from './screens/Profiles';
 import {deviceKey as cacheKey, getCached, prefetchData, useDeviceData} from './cache';
 import {useScrcpyActive, useScrcpyAvailable} from './lib/scrcpy';
-import {usePoll} from './lib/poll';
 
 // prefetchDeviceData warms the shared cache when a device appears online, so
 // opening a screen is instant even the first time. Keys/shapes MUST match what
@@ -58,7 +57,36 @@ function prefetchDeviceData(d: adb.Device) {
 // TTL here was costing a device call per screen change for nothing.
 export const APPS_STALE_MS = 10 * 60_000;
 
-const ACCENTS = ['#a07cf7', '#7aa2ff', '#5ed29a', '#e9b454', '#ec6a73', '#c5a3ff'];
+const DEFAULT_PREFS = new adb.AppPreferences({
+  checkUpdates: true,
+  includePrereleases: true,
+  skippedVersion: '',
+  themeMode: 'system',
+  accentColor: '#a07cf7',
+  uiTextSize: 'default',
+  monoFontSize: 12,
+  sidebarCompact: false,
+  sidebarShowCounts: true,
+  autoPromptProfile: true,
+  logcatDefaultShowSystem: false,
+  logcatDefaultCollapse: true,
+  logcatMaxLines: 5000,
+  screenshotDir: '',
+});
+
+const IDLE_UPDATE_STATE = new updater.State({
+  status: 'idle',
+  currentVersion: '',
+  skippedVersion: '',
+});
+
+const UI_SIZE_ORDER = ['compact', 'default', 'comfortable'] as const;
+
+function applyTypographyPrefs(uiTextSize: string, monoFontSize: number) {
+  const root = document.documentElement;
+  root.setAttribute('data-ui-size', uiTextSize || 'default');
+  root.style.setProperty('--mono-font-size', `${monoFontSize || 12}px`);
+}
 
 // ErrorBoundary keeps a render crash from blanking the whole window (a black
 // screen with no recourse). It shows the error and a Reload affordance instead.
@@ -119,12 +147,80 @@ const HOST_SCREENS: Screen[] = ['emulators'];
 
 function AppInner() {
   const {mode: themeMode, setMode: setTheme, theme, accent, setAccent} = useTheme();
+  const [prefs, setPrefs] = useState<adb.AppPreferences>(() => new adb.AppPreferences({
+    ...DEFAULT_PREFS,
+    themeMode,
+    accentColor: accent,
+    uiTextSize: localStorage.getItem('adbq.uiSize') || 'default',
+    monoFontSize: parseInt(localStorage.getItem('adbq.monoSize') || '12', 10) || 12,
+  }));
+  const [updateState, setUpdateState] = useState<updater.State>(IDLE_UPDATE_STATE);
   const [devices, setDevices] = useState<adb.Device[]>([]);
   const [activeId, setActiveId] = useState<string>('');
   const [screen, setScreen] = useState<Screen>('overview');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [updateOpen, setUpdateOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
-  const [connectAddr, setConnectAddr] = useState('192.168.1.10:5555');
+  const [connectAddr, setConnectAddr] = useState('192.0.2.10:5555');
+
+  const applyPrefsSideEffects = useCallback((p: adb.AppPreferences) => {
+    setTheme((p.themeMode as ThemeMode) || 'system');
+    setAccent(p.accentColor || '#a07cf7');
+    applyTypographyPrefs(p.uiTextSize, p.monoFontSize);
+    localStorage.setItem('adbq.uiSize', p.uiTextSize);
+    localStorage.setItem('adbq.monoSize', String(p.monoFontSize));
+    localStorage.setItem('adbq.logcatCollapse', String(p.logcatDefaultCollapse));
+    logcatStore.configure({maxLines: p.logcatMaxLines, defaultShowSystem: p.logcatDefaultShowSystem});
+  }, [setTheme, setAccent]);
+
+  const updatePrefs = useCallback((patch: Partial<adb.AppPreferences>) => {
+    setPrefs(prev => {
+      const next = new adb.AppPreferences({...prev, ...patch});
+      applyPrefsSideEffects(next);
+      API.SaveAppPreferences(next)
+        .then(saved => { if (saved) setPrefs(saved); })
+        .catch(e => showToast({title: 'Could not save settings', body: String(e), kind: 'err'}));
+      return next;
+    });
+  }, [applyPrefsSideEffects]);
+
+  const resetPrefs = useCallback(() => {
+    API.ResetAppPreferences()
+      .then(saved => {
+        setPrefs(saved);
+        applyPrefsSideEffects(saved);
+        showToast({title: 'Settings restored to defaults', kind: 'ok'});
+      })
+      .catch(e => showToast({title: 'Could not reset settings', body: String(e), kind: 'err'}));
+  }, [applyPrefsSideEffects]);
+
+  // Load persisted preferences and software update status on launch.
+  useEffect(() => {
+    applyTypographyPrefs(prefs.uiTextSize, prefs.monoFontSize);
+    API.GetAppPreferences()
+      .then(saved => {
+        if (!saved) return;
+        setPrefs(saved);
+        applyPrefsSideEffects(saved);
+      })
+      .catch(() => {});
+    API.GetUpdateState().then(st => { if (st) setUpdateState(st); }).catch(() => {});
+    const offUpd = EventsOn('update:state', (st: updater.State) => { if (st) setUpdateState(st); });
+    const offOpenUpd = EventsOn('ui:open-updates', () => setUpdateOpen(true));
+    const offNav = EventsOn('ui:navigate', (payload: string | {screen?: string; serial?: string; pkg?: string}) => {
+      const valid: Screen[] = ['overview', 'logcat', 'shell', 'processes', 'apps', 'files', 'frida', 'forwards', 'network', 'capture', 'iptables', 'emulators'];
+      const target = typeof payload === 'string' ? payload : (payload?.screen || '');
+      if (typeof payload === 'object' && payload) {
+        if (payload.serial) setActiveId(payload.serial);
+        if (target === 'logcat' && payload.serial && payload.pkg) {
+          logcatStore.setFilter(payload.serial, payload.pkg);
+        }
+      }
+      if (valid.includes(target as Screen)) setScreen(target as Screen);
+    });
+    return () => { offUpd(); offOpenUpd(); offNav(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // ─── Device profiles ──────────────────────────────────────────────────────
   const [profilesVersion, setProfilesVersion] = useState(0);
@@ -224,6 +320,20 @@ function AppInner() {
     return EventsOn('devices:changed', (devs: adb.Device[]) => applyDevices(devs));
   }, [reload, applyDevices]);
 
+  // Keep the titlebar ProfileSelector in sync when a profile is applied, bound,
+  // cleared, or captured from the macOS menu bar. Also suppress duplicate in-app
+  // modals when the background macOS popup already prompted for a device key.
+  useEffect(() => {
+    const offChanged = EventsOn('profiles:changed', () => setProfilesVersion(v => v + 1));
+    const offPrompted = EventsOn('profiles:prompted', (key: string) => {
+      if (!key) return;
+      prevOnline.current[key] = true;
+      pendingApply.current.delete(key);
+      setApplyQueue(q => q.filter(e => e.key !== key));
+    });
+    return () => { offChanged(); offPrompted(); };
+  }, []);
+
   // Profile auto-apply: whenever a device becomes available (plugged in,
   // reconnected, or already connected when the app opened), if it has a bound
   // profile, prompt to apply it (confirm-first — never silent, always
@@ -242,8 +352,8 @@ function AppInner() {
       if (d.online && was !== true) {
         // Warm the cacheable screens for an instant open later.
         prefetchDeviceData(d);
-        // Prompt to apply the bound profile, if any.
-        if (!pendingApply.current.has(key)) {
+        // Prompt to apply the bound profile, if enabled in settings.
+        if (prefs.autoPromptProfile && !pendingApply.current.has(key)) {
           pendingApply.current.add(key);
           API.LookupDeviceProfile(key)
             .then(pid => {
@@ -255,7 +365,7 @@ function AppInner() {
       }
       prevOnline.current[key] = d.online;
     }
-  }, [devices, enqueueApply]);
+  }, [devices, enqueueApply, prefs.autoPromptProfile]);
 
   const device = useMemo(() => devices.find(d => d.id === activeId) || devices[0], [devices, activeId]);
 
@@ -274,18 +384,35 @@ function AppInner() {
     device?.id ? cacheKey('forwards', device.id) : '');
   const forwardsCount = (forwardsData?.fwd?.length ?? 0) + (forwardsData?.rev?.length ?? 0);
 
-  // Global keyboard shortcuts: Cmd/Ctrl+1..9 jump to the device screen at that
-  // index, and Cmd/Ctrl+0 to Emulators — the host screen sits outside the
-  // numbering, the way a browser's 0 means "the last one" rather than the
-  // tenth. Numeric keys are ignored when a text input has focus so they don't
-  // hijack typing.
+  // Global keyboard shortcuts:
+  //   Cmd/Ctrl+1..9  → device screens; Cmd/Ctrl+0 → Emulators
+  //   Cmd/Ctrl+,     → Settings
+  //   Alt+Cmd+=/−/0  → step / reset interface text size
   useEffect(() => {
     const order: Screen[] = [
       'overview', 'logcat', 'shell', 'processes', 'apps',
       'files', 'frida', 'forwards', 'network',
     ];
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      if (!(e.metaKey || e.ctrlKey)) return;
+      if (e.altKey && !e.shiftKey) {
+        if (e.key === '=' || e.key === '+' || e.key === '-' || e.key === '0') {
+          e.preventDefault();
+          const curIdx = Math.max(0, UI_SIZE_ORDER.indexOf(prefs.uiTextSize as any));
+          let nextIdx = curIdx;
+          if (e.key === '0') nextIdx = 1;
+          else if (e.key === '-' ) nextIdx = Math.max(0, curIdx - 1);
+          else nextIdx = Math.min(UI_SIZE_ORDER.length - 1, curIdx + 1);
+          updatePrefs({uiTextSize: UI_SIZE_ORDER[nextIdx]});
+        }
+        return;
+      }
+      if (e.altKey || e.shiftKey) return;
+      if (e.key === ',') {
+        e.preventDefault();
+        setSettingsOpen(true);
+        return;
+      }
       if (e.key === '0') {
         e.preventDefault();
         setScreen('emulators');
@@ -300,7 +427,7 @@ function AppInner() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [prefs.uiTextSize, updatePrefs]);
 
   const ScreenComp = {
     overview:   OverviewScreen,
@@ -319,7 +446,12 @@ function AppInner() {
 
   return (
     <div className='app'>
-      <Titlebar theme={theme} setTheme={setTheme} onOpenSettings={() => setSettingsOpen(true)} themeMode={themeMode}
+      <Titlebar theme={theme}
+                setTheme={m => updatePrefs({themeMode: m})}
+                onOpenSettings={() => setSettingsOpen(true)}
+                onOpenUpdates={() => setUpdateOpen(true)}
+                updateState={updateState}
+                themeMode={themeMode}
                 profileSelector={
                   <ProfileSelector device={device} refreshKey={profilesVersion}
                                    onSwitch={switchProfile}
@@ -340,7 +472,10 @@ function AppInner() {
                     }
                     reload();
                   })}/>
-      <Sidebar device={device} screen={screen} setScreen={setScreen} counts={{apps: appsCount, forwards: forwardsCount}}/>
+      <Sidebar device={device} screen={screen} setScreen={setScreen}
+               counts={{apps: appsCount, forwards: forwardsCount}}
+               compact={prefs.sidebarCompact}
+               showCounts={prefs.sidebarShowCounts}/>
       <main className='main'>
         {device || HOST_SCREENS.includes(screen)
           ? <ScreenComp device={device as adb.Device} setScreen={setScreen as any}/>
@@ -355,8 +490,11 @@ function AppInner() {
             </div>}
       </main>
 
-      <Settings open={settingsOpen} onClose={() => setSettingsOpen(false)}
-                themeMode={themeMode} setTheme={setTheme} accent={accent} setAccent={setAccent}/>
+      <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)}
+                     prefs={prefs} onUpdatePrefs={updatePrefs} onResetPrefs={resetPrefs}
+                     updateState={updateState} onOpenUpdates={() => { setSettingsOpen(false); setUpdateOpen(true); }}/>
+      <UpdateModal open={updateOpen} onClose={() => setUpdateOpen(false)}
+                   state={updateState} prefs={prefs} onUpdatePrefs={updatePrefs}/>
 
       <Modal open={connectOpen} onClose={() => setConnectOpen(false)} title='Connect over Wi-Fi'
              footer={<>
@@ -369,7 +507,7 @@ function AppInner() {
              </>}>
         <div className='field'>
           <label>Address</label>
-          <input className='input mono' value={connectAddr} onChange={e => setConnectAddr(e.target.value)} placeholder='192.168.1.10:5555'/>
+          <input className='input mono' value={connectAddr} onChange={e => setConnectAddr(e.target.value)} placeholder='192.0.2.10:5555'/>
           <ConnectCommand addr={connectAddr}/>
         </div>
         <div className='muted' style={{marginTop: 10, fontSize: 11}}>
@@ -404,20 +542,37 @@ function AppInner() {
   );
 }
 
-function Titlebar({theme, setTheme, themeMode, onOpenSettings, profileSelector}: {theme: string; themeMode: ThemeMode; setTheme: (t: ThemeMode) => void; onOpenSettings: () => void; profileSelector?: React.ReactNode}) {
+function Titlebar({
+  theme, setTheme, themeMode, onOpenSettings, onOpenUpdates, updateState, profileSelector,
+}: {
+  theme: string;
+  themeMode: ThemeMode;
+  setTheme: (t: ThemeMode) => void;
+  onOpenSettings: () => void;
+  onOpenUpdates: () => void;
+  updateState: updater.State;
+  profileSelector?: React.ReactNode;
+}) {
   const [v, setV] = useState('');
   useEffect(() => { API.Version().then(setV).catch(() => {}); }, []);
+  const actionable = isUpdateActionable(updateState);
   return (
     <div className='titlebar'>
       <div className='brand'><img src={markUrl} alt='' width={18} height={18} className='brand-mark'/>adbq</div>
       <span className='meta-line muted'>ADB Manager</span>
       {v && <span className='mono subtle' style={{fontSize: 10.5, marginLeft: 6}}>{v}</span>}
+      {actionable && updateState.latest && (
+        <button className='update-pill' onClick={onOpenUpdates} title={`New release ${updateState.latest.tag} is available`}>
+          <Icon.Download width={11} height={11}/>
+          <span>Update {updateState.latest.tag}</span>
+        </button>
+      )}
       <div className='titlebar-spacer'/>
       {profileSelector}
       <IconBtn title={`Theme: ${themeMode}`} onClick={() => setTheme(themeMode === 'dark' ? 'light' : themeMode === 'light' ? 'system' : 'dark')}>
         {theme === 'dark' ? <Icon.Moon width={14} height={14}/> : <Icon.Sun width={14} height={14}/>}
       </IconBtn>
-      <IconBtn title='Settings' onClick={onOpenSettings}><Icon.Settings width={14} height={14}/></IconBtn>
+      <IconBtn title='Settings (⌘,)' onClick={onOpenSettings}><Icon.Settings width={14} height={14}/></IconBtn>
     </div>
   );
 }
@@ -459,7 +614,7 @@ function DeviceTabs({devices, activeId, onSelect, onClose, onAdd}:{devices: adb.
   );
 }
 
-function Sidebar({device, screen, setScreen, counts}:{device?: adb.Device; screen: Screen; setScreen: (s: Screen) => void; counts: {forwards: number; apps: number}}) {
+function Sidebar({device, screen, setScreen, counts, compact, showCounts}:{device?: adb.Device; screen: Screen; setScreen: (s: Screen) => void; counts: {forwards: number; apps: number}; compact: boolean; showCounts: boolean}) {
   const items: {key: Screen; label: string; icon: React.ReactNode; count?: number}[] = [
     {key: 'overview',   label: 'Overview',  icon: <Icon.Activity/>},
     {key: 'logcat',     label: 'Logcat',    icon: <Icon.Monitor/>},
@@ -476,17 +631,19 @@ function Sidebar({device, screen, setScreen, counts}:{device?: adb.Device; scree
   return (
     <aside className='sidebar'>
       {device && (
-        <div className='devicecard'>
+        <div className={`devicecard${compact ? ' compact' : ''}`}>
           <div className='model'>
             <span>{device.label || device.model || 'Device'}</span>
             {device.root ? <Badge kind='accent'>root</Badge> : <Badge>user</Badge>}
           </div>
           <div className='serial'>{device.id}</div>
-          <div className='badges'>
-            <Badge>{device.via}</Badge>
-            {device.androidVersion && <Badge>Android {device.androidVersion}</Badge>}
-            {device.online ? <Badge kind='ok'><span className='dot'/>online</Badge> : <Badge kind='warn'>offline</Badge>}
-          </div>
+          {!compact && (
+            <div className='badges'>
+              <Badge>{device.via}</Badge>
+              {device.androidVersion && <Badge>Android {device.androidVersion}</Badge>}
+              {device.online ? <Badge kind='ok'><span className='dot'/>online</Badge> : <Badge kind='warn'>offline</Badge>}
+            </div>
+          )}
         </div>
       )}
       <div className='group'>
@@ -495,7 +652,7 @@ function Sidebar({device, screen, setScreen, counts}:{device?: adb.Device; scree
           <div key={it.key} className={`nav${screen === it.key ? ' active' : ''}`} onClick={() => setScreen(it.key)}>
             <span className='icon'>{it.icon}</span>
             <span>{it.label}</span>
-            {it.count !== undefined && it.count > 0 && <span className='count'>{it.count}</span>}
+            {showCounts && it.count !== undefined && it.count > 0 && <span className='count'>{it.count}</span>}
           </div>
         ))}
       </div>
@@ -526,290 +683,4 @@ function ConnectCommand({addr}: {addr: string}) {
     return () => { live = false; };
   }, [addr]);
   return <CommandPreview commands={cmds} defaultOpen/>;
-}
-
-function Settings({open, onClose, themeMode, setTheme, accent, setAccent}:{open: boolean; onClose:()=>void; themeMode: ThemeMode; setTheme:(t:ThemeMode)=>void; accent: string; setAccent:(c:string)=>void}) {
-  const [version, setVersion] = useState('');
-  useEffect(() => { if (open) API.ADBVersion().then(setVersion).catch(() => {}); }, [open]);
-  return (
-    <Modal open={open} onClose={onClose} title='Settings' width={520}
-           footer={<button className='btn primary' onClick={onClose}>Done</button>}>
-      <div className='field' style={{marginBottom: 16}}>
-        <label>Theme</label>
-        <div style={{display: 'flex', gap: 6}}>
-          {(['light', 'dark', 'system'] as ThemeMode[]).map(t => (
-            <button key={t} className={`btn sm${themeMode === t ? ' primary' : ''}`} onClick={() => setTheme(t)} style={{textTransform: 'capitalize'}}>{t}</button>
-          ))}
-        </div>
-      </div>
-      <div className='field' style={{marginBottom: 16}}>
-        <label>Accent</label>
-        <div style={{display: 'flex', gap: 8}}>
-          {ACCENTS.map(c => (
-            <button key={c} onClick={() => setAccent(c)}
-                    style={{width: 28, height: 28, borderRadius: 14, background: c, border: accent === c ? '3px solid var(--text)' : '1px solid var(--border)', cursor: 'pointer'}}/>
-          ))}
-        </div>
-      </div>
-      <div className='card' style={{marginBottom: 16}}>
-        <div className='card-body'>
-          <div className='spread'><span className='muted'>adb version</span><span className='mono subtle' style={{fontSize: 11}}>{(version || '').split('\n')[0]}</span></div>
-        </div>
-      </div>
-      <JadxSettings open={open}/>
-      <AdbLoadPanel open={open}/>
-    </Modal>
-  );
-}
-
-// AdbLoadPanel shows how many adb processes adbq has started. adbq is a wrapper
-// around a CLI, so process creation — not parsing, not rendering — is what it
-// actually costs, and the per-second figure is the one number that says whether
-// a change to a read path helped. It lives in Settings rather than a debug
-// build because the honest measurement is the one taken on a real phone with a
-// real ROM, which is exactly where a profiler is not available.
-//
-// It polls only while the Settings modal is open, and counts its own polling:
-// ADBStats itself spawns nothing, so the figure stays truthful.
-function AdbLoadPanel({open}: {open: boolean}) {
-  const [stats, setStats] = useState<adb.ADBStats | null>(null);
-  const [tracking, setTracking] = useState<adb.TrackerState | null>(null);
-  const tick = useCallback(() => {
-    API.ADBStats().then(setStats).catch(() => {});
-    API.DeviceTracking().then(setTracking).catch(() => {});
-  }, []);
-  useEffect(() => { if (open) tick(); }, [open, tick]);
-  usePoll(tick, 1000, open);
-  if (!stats) return null;
-  const top = stats.topCommands ?? [];
-  const busiest = Math.max(1, ...top.map(c => c.count));
-  return (
-    <div className='card' style={{marginTop: 16}}>
-      <div className='card-body'>
-        <div className='spread' style={{alignItems: 'baseline', marginBottom: 10}}>
-          <strong style={{fontSize: 12}}>adb load</strong>
-          <button className='btn sm' onClick={() => API.ResetADBStats().then(() => API.ADBStats().then(setStats))}>
-            Reset window
-          </button>
-        </div>
-        <div className='spread'>
-          <span className='muted'>processes / second</span>
-          <span className='mono' style={{fontSize: 13, fontWeight: 600}}>{stats.perSecond.toFixed(2)}</span>
-        </div>
-        <div className='spread'>
-          <span className='muted'>one-shot spawns</span>
-          <span className='mono subtle' style={{fontSize: 11}}>
-            {stats.spawns.toLocaleString()} in {Math.round(stats.windowSeconds)}s
-          </span>
-        </div>
-        <div className='spread'>
-          <span className='muted'>live streams</span>
-          <span className='mono subtle' style={{fontSize: 11}}>{stats.streams}</span>
-        </div>
-        <div className='spread'>
-          <span className='muted'>device tracking</span>
-          <span className='mono subtle' style={{fontSize: 11}}>
-            {stats.trackingDevices
-              ? `push${tracking?.longForm === false ? ' (short form)' : ''}`
-              : 'polling (fallback)'}
-          </span>
-        </div>
-        {!stats.trackingDevices && tracking?.lastError && (
-          <div className='spread'>
-            <span className='muted'>last tracking error</span>
-            <span className='mono subtle' style={{fontSize: 10.5, maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}}
-                  title={tracking.lastError}>{tracking.lastError}</span>
-          </div>
-        )}
-        {top.length > 0 && (
-          <div style={{marginTop: 10, borderTop: '1px solid var(--border)', paddingTop: 8}}>
-            {top.map(c => (
-              <div key={c.command} style={{display: 'flex', alignItems: 'center', gap: 8, marginBottom: 2}}>
-                <span className='mono subtle' style={{fontSize: 10.5, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}}>
-                  {c.command}
-                </span>
-                <span style={{width: 90, height: 5, background: 'var(--bg-inset)', borderRadius: 3, overflow: 'hidden', flexShrink: 0}}>
-                  <span style={{display: 'block', height: '100%', width: `${(c.count / busiest) * 100}%`, background: 'var(--accent)'}}/>
-                </span>
-                <span className='mono subtle' style={{fontSize: 10.5, width: 46, textAlign: 'right'}}>{c.count.toLocaleString()}</span>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-// jadx is host-wide state, like the SDK path — one installation serves every
-// device — so it is managed here rather than in the Apps screen, which only ever
-// needs the button and the first-run consent dialog.
-function JadxSettings({open}: {open: boolean}) {
-  const [info, setInfo] = useState<adb.JadxInfo | null>(null);
-  const [busy, setBusy] = useState('');
-  const [stage, setStage] = useState('');
-  const [staged, setStaged] = useState('');
-
-  const refresh = useCallback(() => {
-    invalidateJadxInfo();
-    jadxInfo(true).then(setInfo).catch(() => setInfo(null));
-  }, []);
-
-  useEffect(() => {
-    if (!open) return;
-    jadxInfo().then(setInfo).catch(() => setInfo(null));
-    API.StagedApkDir().then(setStaged).catch(() => {});
-    const off = EventsOn('jadx:progress', (p: any) => setStage(String(p?.stage ?? '')));
-    return () => { off(); setStage(''); };
-  }, [open]);
-
-  const download = async () => {
-    if (!info) return;
-    const ok = await confirmDialog({
-      title: 'Download jadx?',
-      body: [...(info.disclosures ?? []), '', `Source: ${info.asset}`, `SHA-256: ${info.sha256}`].join('\n'),
-      confirmLabel: 'Download and verify',
-    });
-    if (!ok) return;
-    setBusy('download');
-    try {
-      setInfo(await API.DownloadJadx());
-      invalidateJadxInfo();
-    } catch (e) {
-      showToast({title: 'Download failed', body: String(e), kind: 'err'});
-    } finally {
-      setBusy(''); setStage(''); refresh();
-    }
-  };
-
-  // Updating is deliberately a manual act: adbq stays on the version it ships a
-  // digest for, and anything newer is only installed after the user has seen
-  // which version it is and what it hashes to.
-  const checkForUpdate = async () => {
-    setBusy('check');
-    try {
-      const rel = await API.JadxLatest();
-      if (!rel.newer && info?.version === rel.version) {
-        showToast({title: `jadx ${rel.version} is the newest release`, body: 'Nothing to do.', kind: 'ok'});
-        return;
-      }
-      if (!rel.sha256) {
-        showToast({
-          title: `jadx ${rel.version} cannot be verified`,
-          body: 'That release publishes no checksum, so adbq will not download it. Install it yourself and point adbq at it below.',
-          kind: 'err', ttl: 9000,
-        });
-        return;
-      }
-      const ok = await confirmDialog({
-        title: `Install jadx ${rel.version}?`,
-        body: [
-          `adbq ships pinned to ${info?.pinnedVersion ?? ''}. This installs a newer release instead.`,
-          '',
-          `Version: ${rel.version}${rel.published ? ` (published ${rel.published.slice(0, 10)})` : ''}`,
-          `Source: ${rel.asset}`,
-          `SHA-256 (published by GitHub): ${rel.sha256}`,
-          '',
-          'The download is verified against that digest before anything is unpacked.',
-        ].join('\n'),
-        confirmLabel: 'Download and verify',
-      });
-      if (!ok) return;
-      setBusy('download');
-      setInfo(await API.UpdateJadx(rel));
-      invalidateJadxInfo();
-    } catch (e) {
-      showToast({title: 'Could not check for a newer release', body: String(e), kind: 'err'});
-    } finally {
-      setBusy(''); setStage(''); refresh();
-    }
-  };
-
-  const remove = async () => {
-    const ok = await confirmDialog({
-      title: 'Remove the downloaded jadx?',
-      body: 'Only the copy adbq downloaded is deleted. It can be downloaded again at any time.',
-      confirmLabel: 'Remove', danger: true,
-    });
-    if (!ok) return;
-    setBusy('remove');
-    try {
-      setInfo(await API.RemoveJadx());
-      invalidateJadxInfo();
-    } catch (e) {
-      showToast({title: 'Could not remove jadx', body: String(e), kind: 'err'});
-    } finally {
-      setBusy(''); refresh();
-    }
-  };
-
-  const pick = async (what: 'jadx' | 'java') => {
-    const p = what === 'jadx' ? await API.PickJadxPath() : await API.PickJavaPath();
-    if (!p) return;
-    try {
-      setInfo(what === 'jadx' ? await API.SetJadxPath(p) : await API.SetJavaPath(p));
-      invalidateJadxInfo();
-    } catch (e) {
-      showToast({title: 'Could not use that path', body: String(e), kind: 'err'});
-    }
-  };
-
-  const clear = async (what: 'jadx' | 'java') => {
-    setInfo(what === 'jadx' ? await API.SetJadxPath('') : await API.SetJavaPath(''));
-    invalidateJadxInfo();
-  };
-
-  return (
-    <div className='card'>
-      <div className='card-header'>
-        <span className='title' style={{fontSize: 12}}>jadx (decompiler)</span>
-        <Badge kind={info?.installed ? (info.java ? 'ok' : 'warn') : 'muted'}>
-          {info?.installed ? (info.kind === 'managed' ? `downloaded ${info.version}` : 'your own install') : 'not installed'}
-        </Badge>
-      </div>
-      <div className='card-body' style={{display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12}}>
-        <div className='spread'>
-          <span className='muted'>Launcher</span>
-          <span className='mono subtle' style={{fontSize: 11}}>{info?.bin || '—'}</span>
-        </div>
-        <div className='spread'>
-          <span className='muted'>Java</span>
-          <span className='mono subtle' style={{fontSize: 11}}>
-            {info?.java ? `${info.javaVersion} · ${info.javaSource}` : '—'}
-          </span>
-        </div>
-        {info && !info.java && (
-          <div className='muted' style={{fontSize: 11, color: 'var(--danger)'}}>{info.javaError}</div>
-        )}
-        {stage && <div className='muted' style={{fontSize: 11}}>{stage}…</div>}
-        {info && !info.installed && (
-          <CodeBlock multiline>{`${info.source}\nversion ${info.pinnedVersion}\nSHA-256 ${info.sha256}`}</CodeBlock>
-        )}
-        <div style={{display: 'flex', gap: 6, flexWrap: 'wrap'}}>
-          {info?.kind !== 'external' && (
-            <button className='btn sm' disabled={busy !== '' || info?.installed} onClick={download}>Download</button>
-          )}
-          <button className='btn sm' disabled={busy !== ''} onClick={checkForUpdate}>Check for a newer release</button>
-          {info?.kind === 'managed' && (
-            <button className='btn sm' disabled={busy !== ''} onClick={remove}>Remove</button>
-          )}
-          <button className='btn sm' disabled={busy !== ''} onClick={() => pick('jadx')}>Use my own…</button>
-          {info?.kind === 'external' && (
-            <button className='btn sm' disabled={busy !== ''} onClick={() => clear('jadx')}>Back to auto-detect</button>
-          )}
-          <button className='btn sm' disabled={busy !== ''} onClick={() => pick('java')}>Set Java…</button>
-        </div>
-        {staged && (
-          <div className='spread' style={{marginTop: 4}}>
-            <span className='muted' style={{fontSize: 11}}>APKs copied here for analysis</span>
-            <button className='btn sm' disabled={busy !== ''} onClick={() => {
-              API.ClearStagedApks()
-                .then(() => showToast({title: 'Staged APKs cleared', kind: 'ok'}))
-                .catch(e => showToast({title: 'Could not clear them', body: String(e), kind: 'err'}));
-            }}>Clear</button>
-          </div>
-        )}
-      </div>
-    </div>
-  );
 }

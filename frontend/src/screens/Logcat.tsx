@@ -1,6 +1,7 @@
 import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {adb} from '../../wailsjs/go/models';
 import * as API from '../../wailsjs/go/main/App';
+import {EventsOn} from '../../wailsjs/runtime/runtime';
 import {Icon} from '../icons';
 import {Combobox, CommandChip, IconBtn, SearchInput, showToast} from '../ui';
 import {useStore} from '../store';
@@ -32,10 +33,10 @@ export function LogcatScreen({device}: {device: adb.Device}) {
   const [search, setSearch] = useState('');
   const [levelMin, setLevelMin] = useState<string>('V');
   const [tail, setTail] = useState(true);
-  // Hide lines an app repeats within seconds of each other. On by default; the
-  // repeats are kept in the buffer either way, so switching it off brings them
-  // straight back.
-  const [collapse, setCollapse] = useState(true);
+  // Hide lines an app repeats within seconds of each other. Defaults to the
+  // user's saved preference; repeats are kept in the buffer either way, so
+  // switching it off brings them straight back.
+  const [collapse, setCollapse] = useState(() => localStorage.getItem('adbq.logcatCollapse') !== 'false');
   const [apps, setApps] = useState<adb.App[]>([]);
   // At most one row is expanded at a time. It is tracked by object identity,
   // not by a content key: chatty apps repeat the same line verbatim, and any
@@ -68,8 +69,8 @@ export function LogcatScreen({device}: {device: adb.Device}) {
 
   // The logcat invocation actually feeding this pane, pid filter and all. Only
   // the backend knows which PID it attached to, so it renders the line
-  // (CLAUDE.md §4.1 K3) — re-read when the filter changes, and once shortly
-  // after, because attaching to a package that has just started takes a moment.
+  // (CLAUDE.md §4.1 K3) — re-read when the filter changes and whenever the
+  // backend attaches to a newly started/restarted process.
   const [cmds, setCmds] = useState<adb.StreamCommands | null>(null);
   useEffect(() => {
     if (!device?.id) return;
@@ -79,7 +80,8 @@ export function LogcatScreen({device}: {device: adb.Device}) {
       .catch(() => { if (live) setCmds(null); });
     read();
     const t = setTimeout(read, 1500);
-    return () => { live = false; clearTimeout(t); };
+    const offPid = EventsOn(`logcat:${device.id}:pid`, read);
+    return () => { live = false; clearTimeout(t); offPid(); };
   }, [device.id, state.pkgFilter]);
 
   useEffect(() => {
@@ -292,8 +294,13 @@ export function LogcatScreen({device}: {device: adb.Device}) {
           </div>
         )}
         {filtered.length === 0 && lines.length === 0 && (
-          <div className='muted' style={{padding: 30, textAlign: 'center'}}>
-            {state.error ? `Logcat failed: ${state.error}` : state.running ? 'Waiting for log lines…' : 'Logcat stopped.'}
+          <div className='muted' style={{padding: 30, textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10}}>
+            <div>{state.error ? `Logcat failed: ${state.error}` : state.running ? 'Waiting for log lines…' : 'Logcat stopped.'}</div>
+            {(state.error || !state.running) && (
+              <button className='btn sm' onClick={() => logcatStore.reconnect(device.id)}>
+                <Icon.Refresh width={12} height={12}/>Reconnect
+              </button>
+            )}
           </div>
         )}
         {filtered.length === 0 && lines.length > 0 && (

@@ -94,6 +94,10 @@ export function CaptureStatus(arg1) {
   return window['go']['main']['App']['CaptureStatus'](arg1);
 }
 
+export function CheckForUpdates(arg1) {
+  return window['go']['main']['App']['CheckForUpdates'](arg1);
+}
+
 export function ChmodFile(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['ChmodFile'](arg1, arg2, arg3, arg4);
 }
@@ -318,6 +322,10 @@ export function GetAppFridaScripts(arg1) {
   return window['go']['main']['App']['GetAppFridaScripts'](arg1);
 }
 
+export function GetAppPreferences() {
+  return window['go']['main']['App']['GetAppPreferences']();
+}
+
 export function GetCodeshareScript(arg1, arg2) {
   return window['go']['main']['App']['GetCodeshareScript'](arg1, arg2);
 }
@@ -344,6 +352,10 @@ export function GetProxy(arg1) {
 
 export function GetStats(arg1) {
   return window['go']['main']['App']['GetStats'](arg1);
+}
+
+export function GetUpdateState() {
+  return window['go']['main']['App']['GetUpdateState']();
 }
 
 export function HostABIs() {
@@ -558,6 +570,10 @@ export function OpenAndroidStudio() {
   return window['go']['main']['App']['OpenAndroidStudio']();
 }
 
+export function OpenExternalURL(arg1) {
+  return window['go']['main']['App']['OpenExternalURL'](arg1);
+}
+
 export function OpenInJadx(arg1, arg2) {
   return window['go']['main']['App']['OpenInJadx'](arg1, arg2);
 }
@@ -568,6 +584,10 @@ export function OpenPath(arg1) {
 
 export function OpenShell(arg1, arg2) {
   return window['go']['main']['App']['OpenShell'](arg1, arg2);
+}
+
+export function PickADBPath() {
+  return window['go']['main']['App']['PickADBPath']();
 }
 
 export function PickAndInstallAPK(arg1) {
@@ -592,6 +612,10 @@ export function PickJavaPath() {
 
 export function PickSDKRoot() {
   return window['go']['main']['App']['PickSDKRoot']();
+}
+
+export function PickScreenshotDir() {
+  return window['go']['main']['App']['PickScreenshotDir']();
 }
 
 export function PlanApkInstall(arg1, arg2) {
@@ -726,6 +750,10 @@ export function ResetADBStats() {
   return window['go']['main']['App']['ResetADBStats']();
 }
 
+export function ResetAppPreferences() {
+  return window['go']['main']['App']['ResetAppPreferences']();
+}
+
 export function ResizeShell(arg1, arg2, arg3) {
   return window['go']['main']['App']['ResizeShell'](arg1, arg2, arg3);
 }
@@ -768,6 +796,10 @@ export function RunCommand(arg1, arg2) {
 
 export function RunCommandRoot(arg1, arg2) {
   return window['go']['main']['App']['RunCommandRoot'](arg1, arg2);
+}
+
+export function SaveAppPreferences(arg1) {
+  return window['go']['main']['App']['SaveAppPreferences'](arg1);
 }
 
 export function SaveFridaScript(arg1) {
@@ -814,6 +846,10 @@ export function SearchCodeshare(arg1) {
   return window['go']['main']['App']['SearchCodeshare'](arg1);
 }
 
+export function SetADBPath(arg1) {
+  return window['go']['main']['App']['SetADBPath'](arg1);
+}
+
 export function SetAppFridaScripts(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['SetAppFridaScripts'](arg1, arg2, arg3, arg4);
 }
@@ -848,6 +884,10 @@ export function SetProxy(arg1, arg2) {
 
 export function SetSDKRoot(arg1) {
   return window['go']['main']['App']['SetSDKRoot'](arg1);
+}
+
+export function SkipUpdateVersion(arg1) {
+  return window['go']['main']['App']['SkipUpdateVersion'](arg1);
 }
 
 export function StagedApkDir() {

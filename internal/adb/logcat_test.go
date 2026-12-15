@@ -43,6 +43,11 @@ func TestParseThreadtimeShapes(t *testing.T) {
 			line: "05-22 12:18:04.123  1582 1612 I JustTag",
 			want: LogEntry{Time: "05-22 12:18:04.123", PID: 1582, TID: 1612, Level: "I", Tag: "JustTag", Msg: ""},
 		},
+		{
+			name: "tag with colon and empty message",
+			line: "05-22 12:18:04.123  1582 1612 D MyTag   : ",
+			want: LogEntry{Time: "05-22 12:18:04.123", PID: 1582, TID: 1612, Level: "D", Tag: "MyTag", Msg: ""},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
